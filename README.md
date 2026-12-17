@@ -1,98 +1,96 @@
 # Blender DLSS 5 Fork (Blender 5.3.1 + Native DLSS 5 Neural Rendering)
 
-基于官方 **Blender 5.3.1**（上游提交 `6dba84d904e6`，分支 `blender-v5.3-release`）构建的定制分支，内置原生 C++ **NVIDIA DLSS 5 Neural Rendering** 合成器节点（`CompositorNodeDLSS5`）与实时性能叠层（Overlay HUD）。
-
-A fork of **Blender 5.3.1** (`6dba84d904e6`) featuring a native C++ **NVIDIA DLSS 5 Neural Rendering** compositor node (`CompositorNodeDLSS5`) and native viewport/editor performance HUD overlays, without bundling any proprietary NVIDIA runtime DLLs.
+A custom fork built from official **Blender 5.3.1** (upstream commit `6dba84d904e6`, branch `blender-v5.3-release`), featuring a native C++ **NVIDIA DLSS 5 Neural Rendering** compositor node (`CompositorNodeDLSS5`) and real-time viewport/editor performance HUD overlays, without bundling any proprietary NVIDIA runtime DLLs.
 
 ---
 
-## 核心特性 / Key Features
+## Key Features
 
-- **原生 C++ 内存直通管线（零临时 EXR 落盘）**
-  直接运行在 Blender 合成器（CPU / GPU Compositor）与 **3D 视口实时合成器（Viewport Compositor）** 内部内存中，无需像传统 Python 插件那样劫持渲染输出读写临时多通道 EXR 文件。`DLSS 5` 节点之后可正常串联 `眩光 (Glare)`、`调色` 等任意下游合成节点。
-- **不包含闭源 DLL，严格遵循 GPL-3.0 合规**
-  本仓库与构建产物**不包含** `nvngx_dlssnr.dll`。节点自身界面保持纯净（无路径输入框），DLL 地址统一在 **`编辑 → 偏好设置 → 系统 → NVIDIA DLSS 5`**（或 `文件路径 → 渲染`）中选择一次即可自动跨会话持久记忆；未指定或找不到 DLL 时，节点与右下角详情叠层均会明确提示 **`无 DLSS`**。
-- **运行时模型热切换（Live NGX Feature Rebuild）**
-  在同分辨率下切换 `Preset`（如 `Original (Honest Tench)` 与 `Optimized (FP8)`）或 `Style`（`Standard` / `Natural` / `Cinematic`）时，桥接层会自动同步 GPU 并释放重建 NGX Feature，立即生效无需重启。
-- **全套微调参数与遮罩支持**
-  支持标量或图像级 `Mask` 混合遮罩、`Depth` 深度引导、`Motion` 运动矢量引导、`0 ~ 2` 扩展强度滑块、时域历史与切镜检测（`Temporal` 面板）以及高动态范围与色彩保留（`Advanced` 面板）。
-- **原生右下角实时详情叠层（Overlay HUD）**
-  在以下三个编辑器的右上角 **叠加层 (Overlays)** 菜单中均内置了原生 **`DLSS 5`** 开关，可在预览区右下角实时显示帧率（FPS）、分阶段耗时（`prep / dlss / out ms`）、分辨率、当前激活模型与风格、引导通道状态及显卡型号（纯 UI 叠层，绝不污染渲染输出图像）：
-  - **3D 视口**：`视图叠加层 (Viewport Overlays)` → `文本 (Text)` → `DLSS 5`
-  - **图像编辑器（F12 渲染结果 / 预览器）**：`叠加层 (Overlays)` → `图像 (Image)` → `DLSS 5`
-  - **合成器节点编辑器（背景预览 Backdrop）**：`叠加层 (Overlays)` → `DLSS 5`
-- **完整官方级硬件加速支持**
-  编译配置启用完整 Cycles `CUDA`、`OptiX 8.0`、`DLSS Ray Reconstruction`、`HIP / HIP-RT`、`Intel oneAPI`、`Embree`、`OpenImageDenoise`、`TBB Malloc Proxy` 与 `Vulkan` 后端。
-
----
-
-## 快速使用指南 / Quick Start
-
-1. 打开 **`编辑 → 偏好设置 (Preferences)` → `系统 (System)` → `NVIDIA DLSS 5`**（或在 `文件路径 → 渲染` 中），在 **`DLSS 5 DLL`** 路径框中选择你本地的 `nvngx_dlssnr.dll` 文件（或所在文件夹）。**只需指定一次，之后重启 Blender 或打开任意工程均自动持久记忆**。
-2. 打开 **合成器 (Compositor)**，勾选启用节点（或创建合成节点树），按 `Shift + A` → `滤镜 (Filter)` → **`DLSS 5`** 添加节点（若尚未配置 DLL，节点与右下角叠层会提示 `无 DLSS`）。
-3. 将渲染层的 `图像 (Image)` 接入 `DLSS 5` 的 `Image` 输入口，输出口接往 `眩光 (Glare)` 或 `组输出 / 合成输出`：
-   - **推荐（提升空间准确度与动画稳定性）**：在视图层属性中勾选 **Z (深度)** 与 **矢量 (Vector)** 通道，分别连入 `DLSS 5` 节点的 `Depth` 与 `Motion` 输入口。
-4. **开启 3D 视口实时预览**：在 3D 视口右上角着色下拉菜单中，将 **合成器 (Compositor)** 设为 **`始终 (Always)`** 或 **`摄像机 (Camera)`**；如需查看实时帧率与推理耗时，在 **视图叠加层 → 文本** 中勾选 **`DLSS 5`**。
+- **Native C++ In-Memory Pipeline (Zero Temporary EXR Disk I/O)**
+  Runs directly in memory within Blender's Compositor (CPU / GPU) and **3D Viewport Compositor**, eliminating the need for traditional Python add-ons that hijack render output to read and write temporary multi-channel EXR files. Any downstream compositing nodes—such as `Glare` or color grading—can be chained normally after the `DLSS 5` node.
+- **No Proprietary DLLs Bundled (Strict GPL-3.0 Compliance)**
+  This repository and its build artifacts do **not** include `nvngx_dlssnr.dll`. The node UI itself remains clean with no path input fields; select the DLL once under **`Edit → Preferences → System → NVIDIA DLSS 5`** (or `File Paths → Render`) and it persists automatically across sessions. When unspecified or missing, both the node and the bottom-right overlay HUD clearly display **`No DLSS`**.
+- **Runtime Model Hot-Swapping (Live NGX Feature Rebuild)**
+  Switching `Preset` (such as `Original (Honest Tench)` and `Optimized (FP8)`) or `Style` (`Standard` / `Natural` / `Cinematic`) at the same resolution automatically synchronizes the GPU and releases/recreates the NGX Feature immediately without requiring a restart.
+- **Full Tuning Parameters & Masking Support**
+  Supports scalar or image-level `Mask` blending, `Depth` guidance, `Motion` vector guidance, extended `0 ~ 2` strength sliders, temporal history and scene-cut detection (`Temporal` panel), and HDR/color preservation (`Advanced` panel).
+- **Native Real-Time Performance HUD Overlay (Bottom-Right)**
+  A native **`DLSS 5`** toggle is built into the top-right **Overlays** menu of all three editors below, displaying real-time FPS, per-stage timing (`prep / dlss / out ms`), resolution, active model and style, guide pass status, and GPU model in the bottom-right corner of the preview area (UI-only overlay; never contaminates rendered output images):
+  - **3D Viewport**: `Viewport Overlays` → `Text` → `DLSS 5`
+  - **Image Editor (F12 render result / viewer)**: `Overlays` → `Image` → `DLSS 5`
+  - **Compositor (Backdrop preview)**: `Overlays` → `DLSS 5`
+- **Full Official-Grade Hardware Acceleration**
+  Configured to enable full Cycles `CUDA`, `OptiX 8.0`, `DLSS Ray Reconstruction`, `HIP / HIP-RT`, `Intel oneAPI`, `Embree`, `OpenImageDenoise`, `TBB Malloc Proxy`, and `Vulkan` backends.
 
 ---
 
-## 节点参数一览 / Node Parameters
+## Quick Start
 
-| 分组 / Panel | 参数 / Socket | 说明 / Description |
+1. Open **`Edit → Preferences → System → NVIDIA DLSS 5`** (or `File Paths → Render`), and select your local `nvngx_dlssnr.dll` file (or its containing folder) in the **`DLSS 5 DLL`** path field. **You only need to specify this once; it persists automatically across Blender restarts and across all projects.**
+2. Open the **Compositor**, enable nodes (or create a compositing node tree), and press `Shift + A` → `Filter` → **`DLSS 5`** to add the node (if no DLL is configured yet, the node and bottom-right overlay display `No DLSS`).
+3. Connect the Render Layers `Image` output to the `Image` input of `DLSS 5`, and route its output to `Glare` or `Group Output / Composite`:
+   - **Recommended (improves spatial accuracy and animation stability)**: Enable the **Z (Depth)** and **Vector** passes in View Layer properties and connect them to the `Depth` and `Motion` inputs of the `DLSS 5` node.
+4. **Enable 3D Viewport live preview**: In the Viewport Shading popover in the top-right corner of the 3D Viewport, set **Compositor** to **`Always`** or **`Camera`**. To monitor real-time FPS and inference timing, enable **`DLSS 5`** under **Viewport Overlays → Text**.
+
+---
+
+## Node Parameters
+
+| Panel | Parameter / Socket | Description |
 | :--- | :--- | :--- |
-| **输入与主控**<br>Main | `Image` / `Depth` / `Motion` / `Mask` | 主图像输入、可选深度（Z）与运动矢量（Vector）引导、以及 `0..1` 局部/全局混合遮罩 |
-| | `Preset` | `Automatic`（310.9+ 默认映射 FP8）、`Original (Honest Tench)`（初代完整模型）、`Optimized (FP8)`（310.9 轻量 FP8 加速模型）、`Preset 3`（预留槽位） |
-| | `Style` | `Standard` / `Natural` / `Cinematic` 画面风格 |
-| | `Intensity` / `Local Structure` / `Local Tone` | 全局神经渲染强度、局部结构锐度、局部影调对比（软范围 `0.0 ~ 2.0`） |
-| | `Model Passes` | 单帧连续迭代次数（`1 ~ 16`，默认 `1`） |
-| **皮肤细节**<br>Custom Skin Detail | `Custom Skin Detail` / `Skin Detail` | 启用后覆盖模型默认的皮肤纹理细节强度（软范围 `0.0 ~ 2.0`） |
-| **时域稳定**<br>Temporal | `Temporal History` / `Reset History` | 跨连续动画帧保留时域历史，或强制重置历史帧 |
-| | `Warmup Frames` | 历史重置时自动预热的迭代帧数（`0 ~ 16`） |
-| | `Scene Cut Threshold` | 基于画面平均亮度跳变的自动切镜重置阈值（`0` 为关闭） |
-| | `Invert Motion` / `Motion Scale` | 反转运动矢量方向 / 缩放运动矢量幅度 |
-| **高级设置**<br>Advanced | `Auto Mask` / `Mask Blend Mode` | 模型内置自动遮罩开关与 `DLSSNR.MaskBlendMode`（310.9+）显式模式选择 |
-| | `Preserve HDR` / `Max Brighten Ratio` | 保留超过 `1.0` 的线性高光比例及最大提亮倍率上限 |
-| | `Color Strength` | 神经渲染色彩倾向保留度（`1.0` 为完整色彩，`0.0` 为仅应用亮度变化并保留原图色度） |
-| | `Pre-Exposure` / `Hide Indicator` | `DLSS.Pre.Exposure` 预曝光系数 / 自动裁剪屏蔽底层 NGX 调试水印 |
+| **Main** | `Image` / `Depth` / `Motion` / `Mask` | Primary image input, optional Depth (Z) and Motion (Vector) guidance, and a `0..1` local/global blend mask |
+| | `Preset` | `Automatic` (defaults to FP8 on 310.9+), `Original (Honest Tench)` (initial full model), `Optimized (FP8)` (lightweight 310.9 FP8 accelerated model), `Preset 3` (reserved slot) |
+| | `Style` | `Standard` / `Natural` / `Cinematic` visual style |
+| | `Intensity` / `Local Structure` / `Local Tone` | Global neural rendering strength, local structure sharpness, and local tone contrast (soft range `0.0 ~ 2.0`) |
+| | `Model Passes` | Number of consecutive iterations per frame (`1 ~ 16`, default `1`) |
+| **Custom Skin Detail** | `Custom Skin Detail` / `Skin Detail` | Overrides the model's default skin texture detail strength when enabled (soft range `0.0 ~ 2.0`) |
+| **Temporal** | `Temporal History` / `Reset History` | Retains temporal history across consecutive animation frames, or forces a history reset |
+| | `Warmup Frames` | Number of warmup iteration frames automatically executed when history is reset (`0 ~ 16`) |
+| | `Scene Cut Threshold` | Automatic scene-cut reset threshold based on average frame luminance jumps (`0` disables) |
+| | `Invert Motion` / `Motion Scale` | Inverts motion vector direction / scales motion vector magnitude |
+| **Advanced** | `Auto Mask` / `Mask Blend Mode` | Built-in auto-mask toggle and explicit `DLSSNR.MaskBlendMode` selection (310.9+) |
+| | `Preserve HDR` / `Max Brighten Ratio` | Preservation ratio for linear highlights above `1.0` and maximum brightening multiplier cap |
+| | `Color Strength` | Retention of neural rendering color shift (`1.0` applies full color, `0.0` applies luminance changes only while preserving original chroma) |
+| | `Pre-Exposure` / `Hide Indicator` | `DLSS.Pre.Exposure` multiplier / automatically crops out and hides the underlying NGX debug watermark |
 
 ---
 
-## 架构与核心源码变更 / Architecture & Modified Files
+## Architecture & Modified Files
 
 - [`intern/dlss5_bridge/`](intern/dlss5_bridge/)
-  - `include/dlss5_bridge.h` & `intern/dlss5_bridge.cpp`：独立编译为 `blendlss5_nvngx.dll`，封装 D3D12 资源管理与 NGX `Feature 18` 调用，支持多流（视口流与最终渲染流隔离）及 `Preset` / `Style` 变更热重建。
-  - `include/dlss5_runtime.hh` & `intern/dlss5_runtime.cc`：静态库 `bf_intern_dlss5_runtime`，负责线程安全动态加载桥接 DLL、规范化用户指定的 `nvngx_dlssnr.dll` 路径，以及维护无锁争用的实时性能统计快照。
+  - `include/dlss5_bridge.h` & `intern/dlss5_bridge.cpp`: Built separately as `blendlss5_nvngx.dll`, encapsulating D3D12 resource management and NGX `Feature 18` invocation with multi-stream isolation (separating viewport and final render streams) and live rebuild on `Preset` / `Style` changes.
+  - `include/dlss5_runtime.hh` & `intern/dlss5_runtime.cc`: Static library `bf_intern_dlss5_runtime`, handling thread-safe dynamic loading of the bridge DLL, normalization of the user-specified `nvngx_dlssnr.dll` path, and lock-contention-free real-time performance snapshot tracking.
 - [`source/blender/nodes/composite/nodes/node_composite_dlss5.cc`](source/blender/nodes/composite/nodes/node_composite_dlss5.cc)
-  原生 `CompositorNodeDLSS5` 节点声明、OCIO 场景线性/显示空间往返转换、深度与运动矢量转换、HDR 高光/色度保护及 GPU/CPU 合成器结果回写。
-- **DNA / RNA / 偏好设置 / 菜单与视图叠层（Overlay HUD）**
-  - [`source/blender/blenkernel/BKE_node_legacy_types.hh`](source/blender/blenkernel/BKE_node_legacy_types.hh)、[`source/blender/makesdna/DNA_node_types.h`](source/blender/makesdna/DNA_node_types.h)、[`source/blender/makesrna/intern/rna_nodetree.cc`](source/blender/makesrna/intern/rna_nodetree.cc)、[`source/blender/makesrna/intern/rna_userdef.cc`](source/blender/makesrna/intern/rna_userdef.cc)
-  - [`source/blender/makesdna/DNA_view3d_types.h`](source/blender/makesdna/DNA_view3d_types.h)、[`source/blender/makesdna/DNA_space_enums.h`](source/blender/makesdna/DNA_space_enums.h)、[`source/blender/makesrna/intern/rna_space.cc`](source/blender/makesrna/intern/rna_space.cc)
-  - [`source/blender/editors/util/ed_draw.cc`](source/blender/editors/util/ed_draw.cc)、[`source/blender/editors/space_view3d/view3d_draw.cc`](source/blender/editors/space_view3d/view3d_draw.cc)、[`source/blender/editors/space_image/space_image.cc`](source/blender/editors/space_image/space_image.cc)、[`source/blender/editors/space_node/node_draw.cc`](source/blender/editors/space_node/node_draw.cc)
-  - [`scripts/startup/bl_ui/node_add_menu_compositor.py`](scripts/startup/bl_ui/node_add_menu_compositor.py)、[`scripts/startup/bl_ui/space_userpref.py`](scripts/startup/bl_ui/space_userpref.py)、[`scripts/startup/bl_ui/space_view3d.py`](scripts/startup/bl_ui/space_view3d.py)、[`scripts/startup/bl_ui/space_image.py`](scripts/startup/bl_ui/space_image.py)、[`scripts/startup/bl_ui/space_node.py`](scripts/startup/bl_ui/space_node.py)
+  Native `CompositorNodeDLSS5` node declaration, OCIO scene-linear/display space round-trip conversion, depth and motion vector conversion, HDR highlight/chroma preservation, and GPU/CPU Compositor output write-back.
+- **DNA / RNA / Preferences / Menus & Overlay HUD**
+  - [`source/blender/blenkernel/BKE_node_legacy_types.hh`](source/blender/blenkernel/BKE_node_legacy_types.hh), [`source/blender/makesdna/DNA_node_types.h`](source/blender/makesdna/DNA_node_types.h), [`source/blender/makesrna/intern/rna_nodetree.cc`](source/blender/makesrna/intern/rna_nodetree.cc), [`source/blender/makesrna/intern/rna_userdef.cc`](source/blender/makesrna/intern/rna_userdef.cc)
+  - [`source/blender/makesdna/DNA_view3d_types.h`](source/blender/makesdna/DNA_view3d_types.h), [`source/blender/makesdna/DNA_space_enums.h`](source/blender/makesdna/DNA_space_enums.h), [`source/blender/makesrna/intern/rna_space.cc`](source/blender/makesrna/intern/rna_space.cc)
+  - [`source/blender/editors/util/ed_draw.cc`](source/blender/editors/util/ed_draw.cc), [`source/blender/editors/space_view3d/view3d_draw.cc`](source/blender/editors/space_view3d/view3d_draw.cc), [`source/blender/editors/space_image/space_image.cc`](source/blender/editors/space_image/space_image.cc), [`source/blender/editors/space_node/node_draw.cc`](source/blender/editors/space_node/node_draw.cc)
+  - [`scripts/startup/bl_ui/node_add_menu_compositor.py`](scripts/startup/bl_ui/node_add_menu_compositor.py), [`scripts/startup/bl_ui/space_userpref.py`](scripts/startup/bl_ui/space_userpref.py), [`scripts/startup/bl_ui/space_view3d.py`](scripts/startup/bl_ui/space_view3d.py), [`scripts/startup/bl_ui/space_image.py`](scripts/startup/bl_ui/space_image.py), [`scripts/startup/bl_ui/space_node.py`](scripts/startup/bl_ui/space_node.py)
 
 ---
 
-## 从源码编译 (Windows x64) / Building from Source
+## Building from Source (Windows x64)
 
-### 环境准备 / Prerequisites
-1. **Visual Studio 2022**（勾选“使用 C++ 的桌面开发”，含内置 CMake 与 Ninja）
-2. **Git**（含 Git LFS，用于拉取 Blender 官方 Windows 预编译依赖库）
-3. **可选 GPU SDK**：
-   - NVIDIA [OptiX 8.0+ Headers (`NVIDIA/optix-dev`)](https://github.com/NVIDIA/optix-dev)（启用 Cycles OptiX 支持）
-   - NVIDIA [DLSS SDK Headers (`NVIDIA/DLSS`)](https://github.com/NVIDIA/DLSS)（启用 Cycles DLSS Ray Reconstruction 支持）
-   - NVIDIA CUDA Toolkit 12.8+（如需从源码重新编译 Cycles `.cubin` / `.ptx` 显卡内核）
+### Prerequisites
+1. **Visual Studio 2022** (with the "Desktop development with C++" workload, including built-in CMake and Ninja)
+2. **Git** (with Git LFS, required to fetch Blender's official precompiled Windows libraries)
+3. **Optional GPU SDKs**:
+   - NVIDIA [OptiX 8.0+ Headers (`NVIDIA/optix-dev`)](https://github.com/NVIDIA/optix-dev) (enables Cycles OptiX support)
+   - NVIDIA [DLSS SDK Headers (`NVIDIA/DLSS`)](https://github.com/NVIDIA/DLSS) (enables Cycles DLSS Ray Reconstruction support)
+   - NVIDIA CUDA Toolkit 12.8+ (required if compiling Cycles `.cubin` / `.ptx` GPU kernels from source)
 
-### 编译步骤 / Build Steps
+### Build Steps
 
 ```bat
-:: 1. 克隆本仓库
-git clone https://github.com/lsjllxhc/Blender-DLSS5-fork.git blender
+:: 1. Clone this repository
+git clone [https://github.com/lsjllxhc/Blender-DLSS5-fork.git](https://github.com/lsjllxhc/Blender-DLSS5-fork.git) blender
 cd blender
 
-:: 2. 拉取 Blender 5.3 官方 Windows x64 预编译依赖库至 lib\windows_x64
-git clone --depth 1 --branch blender-v5.3-release https://projects.blender.org/blender/lib-windows_x64.git lib/windows_x64
+:: 2. Fetch Blender 5.3's official Windows x64 precompiled libraries into lib\windows_x64
+git clone --depth 1 --branch blender-v5.3-release [https://projects.blender.org/blender/lib-windows_x64.git](https://projects.blender.org/blender/lib-windows_x64.git) lib/windows_x64
 
-:: 3. 生成 Ninja 工程并编译安装
+:: 3. Generate Ninja build files and build/install
 make.bat full ninja 2022 nobuild
 cmake -B ..\build_windows_Full_x64_vc17_Release ^
   -DOPTIX_ROOT_DIR=path/to/optix-dev ^
@@ -105,14 +103,14 @@ cmake -B ..\build_windows_Full_x64_vc17_Release ^
 cmake --build ..\build_windows_Full_x64_vc17_Release --target install
 ```
 
-编译完成后，可执行文件 `blender.exe` 与桥接库 `blendlss5_nvngx.dll` 位于 `..\build_windows_Full_x64_vc17_Release\bin\`。
+Once the build completes, `blender.exe` and the bridge library `blendlss5_nvngx.dll` can be found in `..\build_windows_Full_x64_vc17_Release\bin\`.
 
 ---
 
-## 开源许可与声明 / License & Disclaimer
+## License & Disclaimer
 
-- 本项目基于 [Blender](https://www.blender.org/) 修改，整体遵循 **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)** 开源许可证：
-  - 完整 GPL-3.0 许可证文本见根目录 [`LICENSE`](LICENSE) 及 [`doc/license/GPL3-license.txt`](doc/license/GPL3-license.txt)；
-  - Blender 上游许可说明见 [`COPYING`](COPYING) 与 [`doc/license/`](doc/license/)；
-  - 第三方依赖库许可汇总见 [`release/license/license.md`](release/license/license.md)。
-- **免责声明**：本项目为非官方社区开源分支，与 Blender Foundation 及 NVIDIA Corporation 无隶属关系。NVIDIA、GeForce、OptiX 与 DLSS 均为 NVIDIA Corporation 的注册商标；本仓库不分发任何 NVIDIA 闭源二进制文件（如 `nvngx_dlssnr.dll`）。
+- This project is modified from [Blender](https://www.blender.org/) and is licensed as a whole under the **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**:
+  - Full GPL-3.0 license text: [`LICENSE`](LICENSE) and [`doc/license/GPL3-license.txt`](doc/license/GPL3-license.txt)
+  - Upstream Blender licensing notes: [`COPYING`](COPYING) and [`doc/license/`](doc/license/)
+  - Third-party dependency licenses: [`release/license/license.md`](release/license/license.md)
+- **Disclaimer**: This is an unofficial community open-source fork and is not affiliated with the Blender Foundation or NVIDIA Corporation. NVIDIA, GeForce, OptiX, and DLSS are registered trademarks of NVIDIA Corporation. This repository does not distribute any proprietary NVIDIA binaries (such as `nvngx_dlssnr.dll`).
