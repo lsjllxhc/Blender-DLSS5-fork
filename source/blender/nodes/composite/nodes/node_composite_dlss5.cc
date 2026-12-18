@@ -27,6 +27,7 @@
 #include "DNA_object_types.h"
 #include "DNA_scene_types.h"
 
+#include "BKE_global.hh"
 #include "BKE_main.hh"
 #include "BKE_scene.hh"
 
@@ -363,6 +364,14 @@ class DLSS5Operation : public NodeOperation {
     const int2 size = domain.data_size;
     const int stream = this->context().is_viewport() ? 1 : 0;
     const bool use_gpu = this->context().use_gpu();
+
+    /* Yield the GPU and bridge mutex completely to active F12 / Ctrl+F12 renders so the
+     * 3D Viewport realtime compositor never contends with final animation rendering. */
+    if (stream == 1 && G.is_rendering) {
+      output_image.share_data(input_image);
+      return;
+    }
+
     const auto t_start = std::chrono::steady_clock::now();
     const auto ms_between = [](const std::chrono::steady_clock::time_point a,
                                const std::chrono::steady_clock::time_point b) -> double {

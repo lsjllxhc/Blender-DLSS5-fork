@@ -213,7 +213,7 @@ struct Targets {
     UINT64 uploadSize = 0, readbackSize = 0;
     bool depthConst = false, mvecConst = false;   // constant guides already on the GPU
 };
-Targets g_t;
+std::map<int, Targets> g_targets;    // key = stream
 
 struct Feature { NgxHandle* handle = nullptr; int w = 0, h = 0, preset = -1, style = -1; };
 std::map<int, Feature> g_features;   // key = stream * 64 + pass
@@ -306,31 +306,40 @@ inline UINT pitch_of(int w, UINT bpp)
 }
 inline UINT64 align_up(UINT64 v, UINT64 a) { return (v + a - 1) / a * a; }
 
-void release_targets()
+void release_targets(Targets& tgt)
 {
-    for (Tex* t : {&g_t.color, &g_t.depth, &g_t.mvec, &g_t.out[0], &g_t.out[1]}) safe_release(t->res);
-    safe_release(g_t.upload);
-    safe_release(g_t.readback);
-    g_t = Targets{};
+    for (Tex* t : {&tgt.color, &tgt.depth, &tgt.mvec, &tgt.out[0], &tgt.out[1]}) safe_release(t->res);
+    safe_release(tgt.upload);
+    safe_release(tgt.readback);
+    tgt = Targets{};
 }
 
-bool ensure_targets(int w, int h)
+void release_all_targets()
 {
-    if (g_t.w == w && g_t.h == h && g_t.color.res) return true;
-    release_targets();
-    g_t.w = w; g_t.h = h;
-    if (!make_tex(g_t.color, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, 4, false)) return false;
-    if (!make_tex(g_t.depth, w, h, DXGI_FORMAT_R32_FLOAT, 4, false)) return false;
-    if (!make_tex(g_t.mvec, w, h, DXGI_FORMAT_R16G16_FLOAT, 4, false)) return false;
-    if (!make_tex(g_t.out[0], w, h, DXGI_FORMAT_R8G8B8A8_UNORM, 4, true)) return false;
-    if (!make_tex(g_t.out[1], w, h, DXGI_FORMAT_R8G8B8A8_UNORM, 4, true)) return false;
+    for (auto& kv : g_targets) release_targets(kv.second);
+    g_targets.clear();
+}
+
+Targets* ensure_targets(int stream, int w, int h)
+{
+    Targets& tgt = g_targets[stream];
+    if (tgt.w == w && tgt.h == h && tgt.color.res) return &tgt;
+    if (tgt.color.res && g_queue && g_fence) wait_gpu();
+    release_targets(tgt);
+    tgt.w = w; tgt.h = h;
+    if (!make_tex(tgt.color, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, 4, false)) { release_targets(tgt); return nullptr; }
+    if (!make_tex(tgt.depth, w, h, DXGI_FORMAT_R32_FLOAT, 4, false)) { release_targets(tgt); return nullptr; }
+    if (!make_tex(tgt.mvec, w, h, DXGI_FORMAT_R16G16_FLOAT, 4, false)) { release_targets(tgt); return nullptr; }
+    if (!make_tex(tgt.out[0], w, h, DXGI_FORMAT_R8G8B8A8_UNORM, 4, true)) { release_targets(tgt); return nullptr; }
+    if (!make_tex(tgt.out[1], w, h, DXGI_FORMAT_R8G8B8A8_UNORM, 4, true)) { release_targets(tgt); return nullptr; }
     const UINT64 A = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
-    g_t.uploadSize = 3 * (align_up((UINT64)pitch_of(w, 4) * h, A) + A);
-    g_t.readbackSize = (UINT64)pitch_of(w, 4) * h;
-    g_t.upload = make_buffer(g_t.uploadSize, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
-    g_t.readback = make_buffer(g_t.readbackSize, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
-    log("targets %dx%d", w, h);
-    return g_t.upload && g_t.readback;
+    tgt.uploadSize = 3 * (align_up((UINT64)pitch_of(w, 4) * h, A) + A);
+    tgt.readbackSize = (UINT64)pitch_of(w, 4) * h;
+    tgt.upload = make_buffer(tgt.uploadSize, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+    tgt.readback = make_buffer(tgt.readbackSize, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    if (!tgt.upload || !tgt.readback) { release_targets(tgt); return nullptr; }
+    log("targets stream=%d %dx%d", stream, w, h);
+    return &tgt;
 }
 
 void barrier(Tex& t, D3D12_RESOURCE_STATES to)
@@ -355,20 +364,20 @@ void uav_barrier(Tex& t)
 }
 
 template <class Fill>
-UINT64 stage(Tex& t, uint8_t* mapped, UINT64 offset, Fill fill)
+UINT64 stage(Targets& tgt, Tex& t, uint8_t* mapped, UINT64 offset, Fill fill)
 {
-    const UINT pitch = pitch_of(g_t.w, t.bpp);
+    const UINT pitch = pitch_of(tgt.w, t.bpp);
     offset = align_up(offset, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
     {   // rows are independent: fill them on several threads
-        const int H = g_t.h;
+        const int H = tgt.h;
         const int nt = H >= 256 ? (int)std::clamp(std::thread::hardware_concurrency(), 1u, 8u) : 1;
         if (nt == 1) {
             for (int y = 0; y < H; ++y) fill(mapped + offset + (UINT64)y * pitch, y);
         } else {
             std::vector<std::thread> ts;
             const int step = (H + nt - 1) / nt;
-            for (int t = 0; t < nt; ++t) {
-                const int y0 = t * step, y1 = std::min(H, y0 + step);
+            for (int ti = 0; ti < nt; ++ti) {
+                const int y0 = ti * step, y1 = std::min(H, y0 + step);
                 if (y0 < y1)
                     ts.emplace_back([&, y0, y1] { for (int y = y0; y < y1; ++y) fill(mapped + offset + (UINT64)y * pitch, y); });
             }
@@ -378,16 +387,16 @@ UINT64 stage(Tex& t, uint8_t* mapped, UINT64 offset, Fill fill)
     barrier(t, D3D12_RESOURCE_STATE_COPY_DEST);
     D3D12_TEXTURE_COPY_LOCATION dst{}; dst.pResource = t.res;
     dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    D3D12_TEXTURE_COPY_LOCATION src{}; src.pResource = g_t.upload;
+    D3D12_TEXTURE_COPY_LOCATION src{}; src.pResource = tgt.upload;
     src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     src.PlacedFootprint.Offset = offset;
     src.PlacedFootprint.Footprint.Format = t.fmt;
-    src.PlacedFootprint.Footprint.Width = (UINT)g_t.w;
-    src.PlacedFootprint.Footprint.Height = (UINT)g_t.h;
+    src.PlacedFootprint.Footprint.Width = (UINT)tgt.w;
+    src.PlacedFootprint.Footprint.Height = (UINT)tgt.h;
     src.PlacedFootprint.Footprint.Depth = 1;
     src.PlacedFootprint.Footprint.RowPitch = pitch;
     g_cmd->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-    return offset + (UINT64)pitch * g_t.h;
+    return offset + (UINT64)pitch * tgt.h;
 }
 
 uint16_t to_half(float f)
@@ -614,7 +623,9 @@ DLSS5B_API int32_t dlss5b_process(const DLSS5B_Frame* f, const DLSS5B_Settings* 
     const int H = h + pad;
     auto srow = [&](int y) { return y < h ? h - 1 - y : std::min(y - h, h - 1); };  // D3D row -> source row
     const int passes = std::clamp(f->passes, 1, DLSS5B_MAX_PASSES);
-    if (!ensure_targets(w, H)) return 3;
+    Targets* tgt_ptr = ensure_targets(f->stream, w, H);
+    if (!tgt_ptr) return 3;
+    Targets& tgt = *tgt_ptr;
     for (int p = 0; p < passes; ++p)
         if (!ensure_feature(f->stream, p, w, H, *s)) return 4;
 
@@ -623,50 +634,50 @@ DLSS5B_API int32_t dlss5b_process(const DLSS5B_Frame* f, const DLSS5B_Settings* 
     // ---- upload (flip bottom-up -> top-down) ----------------------------
     uint8_t* mapped = nullptr;
     D3D12_RANGE none{0, 0};
-    if (FAILED(g_t.upload->Map(0, &none, reinterpret_cast<void**>(&mapped)))) { g_cmd->Close(); fail("Map(upload) failed"); return 6; }
+    if (FAILED(tgt.upload->Map(0, &none, reinterpret_cast<void**>(&mapped)))) { g_cmd->Close(); fail("Map(upload) failed"); return 6; }
     UINT64 off = 0;
-    off = stage(g_t.color, mapped, off, [&](uint8_t* dst, int y) {
+    off = stage(tgt, tgt.color, mapped, off, [&](uint8_t* dst, int y) {
         std::memcpy(dst, f->color + (size_t)srow(y) * w * 4, (size_t)w * 4);
     });
     // Guides: when absent they're a constant plane / zero vectors, uploaded once per size.
-    if (f->depth || !g_t.depthConst) {
-        off = stage(g_t.depth, mapped, off, [&](uint8_t* dst, int y) {
+    if (f->depth || !tgt.depthConst) {
+        off = stage(tgt, tgt.depth, mapped, off, [&](uint8_t* dst, int y) {
             float* d = reinterpret_cast<float*>(dst);
             if (!f->depth) { std::fill(d, d + w, 0.5f); return; }
             const float* sp = f->depth + (size_t)srow(y) * w;
             for (int x = 0; x < w; ++x) d[x] = std::isfinite(sp[x]) ? std::clamp(sp[x], 0.0f, 1.0f) : 1.0f;
         });
-        g_t.depthConst = !f->depth;
+        tgt.depthConst = !f->depth;
     }
-    if (f->motion || !g_t.mvecConst) {
-        off = stage(g_t.mvec, mapped, off, [&](uint8_t* dst, int y) {
+    if (f->motion || !tgt.mvecConst) {
+        off = stage(tgt, tgt.mvec, mapped, off, [&](uint8_t* dst, int y) {
             uint16_t* d = reinterpret_cast<uint16_t*>(dst);
             if (!f->motion) { std::memset(d, 0, (size_t)w * 4); return; }
             const float* sp = f->motion + (size_t)srow(y) * w * 2;
             for (int x = 0; x < w * 2; ++x) d[x] = to_half(std::isfinite(sp[x]) ? sp[x] : 0.0f);
         });
-        g_t.mvecConst = !f->motion;
+        tgt.mvecConst = !f->motion;
     }
-    g_t.upload->Unmap(0, nullptr);
+    tgt.upload->Unmap(0, nullptr);
 
     const D3D12_RESOURCE_STATES kIn = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    barrier(g_t.color, kIn);
-    barrier(g_t.depth, kIn);
-    barrier(g_t.mvec, kIn);
+    barrier(tgt.color, kIn);
+    barrier(tgt.depth, kIn);
+    barrier(tgt.mvec, kIn);
 
     // ---- passes -----------------------------------------------------------
-    Tex* input = &g_t.color;
+    Tex* input = &tgt.color;
     Tex* output = nullptr;
     for (int p = 0; p < passes; ++p) {
-        output = &g_t.out[p & 1];
+        output = &tgt.out[p & 1];
         barrier(*input, kIn);
         barrier(*output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
         P_Reset(&g_params);
         P_SetPtr(&g_params, "DLSSNR.Color", input->res);
         P_SetPtr(&g_params, "DLSSNR.Output", output->res);
-        P_SetPtr(&g_params, "DLSSNR.MVec", g_t.mvec.res);
-        P_SetPtr(&g_params, "DLSSNR.Depth", g_t.depth.res);
+        P_SetPtr(&g_params, "DLSSNR.MVec", tgt.mvec.res);
+        P_SetPtr(&g_params, "DLSSNR.Depth", tgt.depth.res);
         P_SetUI(&g_params, "DLSSNR.Enabled", 1u);
         P_SetUI(&g_params, "DLSSNR.Width", (unsigned)w);
         P_SetUI(&g_params, "DLSSNR.Height", (unsigned)H);
@@ -707,7 +718,7 @@ DLSS5B_API int32_t dlss5b_process(const DLSS5B_Frame* f, const DLSS5B_Settings* 
     const UINT pitch = pitch_of(w, 4);
     D3D12_TEXTURE_COPY_LOCATION src{}; src.pResource = output->res;
     src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    D3D12_TEXTURE_COPY_LOCATION dst{}; dst.pResource = g_t.readback;
+    D3D12_TEXTURE_COPY_LOCATION dst{}; dst.pResource = tgt.readback;
     dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     dst.PlacedFootprint.Footprint.Format = output->fmt;
     dst.PlacedFootprint.Footprint.Width = (UINT)w;
@@ -719,11 +730,11 @@ DLSS5B_API int32_t dlss5b_process(const DLSS5B_Frame* f, const DLSS5B_Settings* 
     if (!submit()) return 8;
 
     uint8_t* rb = nullptr;
-    D3D12_RANGE full{0, (SIZE_T)g_t.readbackSize};
-    if (FAILED(g_t.readback->Map(0, &full, reinterpret_cast<void**>(&rb)))) { fail("Map(readback) failed"); return 9; }
+    D3D12_RANGE full{0, (SIZE_T)tgt.readbackSize};
+    if (FAILED(tgt.readback->Map(0, &full, reinterpret_cast<void**>(&rb)))) { fail("Map(readback) failed"); return 9; }
     for (int y = 0; y < h; ++y)   // back to bottom-up; the caller restores alpha if it needs it
         std::memcpy(out + (size_t)(h - 1 - y) * w * 4, rb + (size_t)y * pitch, (size_t)w * 4);
-    g_t.readback->Unmap(0, &none);
+    tgt.readback->Unmap(0, &none);
     return 0;
 }
 
@@ -735,6 +746,11 @@ DLSS5B_API void dlss5b_release_stream(int32_t stream)
         if (it->first / 64 == stream) { release_feature(it->second); it = g_features.erase(it); }
         else ++it;
     }
+    auto tit = g_targets.find(stream);
+    if (tit != g_targets.end()) {
+        release_targets(tit->second);
+        g_targets.erase(tit);
+    }
 }
 
 DLSS5B_API void dlss5b_shutdown(void)
@@ -742,7 +758,7 @@ DLSS5B_API void dlss5b_shutdown(void)
     if (g_queue && g_fence) wait_gpu();
     for (auto& kv : g_features) release_feature(kv.second);
     g_features.clear();
-    release_targets();
+    release_all_targets();
     if (g_ngxInit) { NgxResult r = call_shutdown(); log("Shutdown1 -> 0x%08X", r); }
     g_ngxInit = false;
     safe_release(g_cmd);

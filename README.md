@@ -1,5 +1,7 @@
 # Blender DLSS 5 Fork (Blender 5.3.1 + Native DLSS 5 Neural Rendering)
 
+**English** | [简体中文](README_CN.md)
+
 A custom fork built from official **Blender 5.3.1** (upstream commit `6dba84d904e6`, branch `blender-v5.3-release`), featuring a native C++ **NVIDIA DLSS 5 Neural Rendering** compositor node (`CompositorNodeDLSS5`) and real-time viewport/editor performance HUD overlays, without bundling any proprietary NVIDIA runtime DLLs.
 
 ---
@@ -31,6 +33,7 @@ A custom fork built from official **Blender 5.3.1** (upstream commit `6dba84d904
 3. Connect the Render Layers `Image` output to the `Image` input of `DLSS 5`, and route its output to `Glare` or `Group Output / Composite`:
    - **Recommended (improves spatial accuracy and animation stability)**: Enable the **Z (Depth)** and **Vector** passes in View Layer properties and connect them to the `Depth` and `Motion` inputs of the `DLSS 5` node.
 4. **Enable 3D Viewport live preview**: In the Viewport Shading popover in the top-right corner of the 3D Viewport, set **Compositor** to **`Always`** or **`Camera`**. To monitor real-time FPS and inference timing, enable **`DLSS 5`** under **Viewport Overlays → Text**.
+5. **Tip for EEVEE animation rendering (`Ctrl + F12`)**: During active final renders, the 3D Viewport DLSS 5 stream automatically yields the GPU and bridge lock to the render stream, and each stream maintains its own dedicated D3D12 target buffers. For maximum EEVEE lighting stability when rendering long animations in the GUI, it is also recommended to enable **`Render → Lock Interface`**.
 
 ---
 
@@ -84,11 +87,11 @@ A custom fork built from official **Blender 5.3.1** (upstream commit `6dba84d904
 
 ```bat
 :: 1. Clone this repository
-git clone [https://github.com/lsjllxhc/Blender-DLSS5-fork.git](https://github.com/lsjllxhc/Blender-DLSS5-fork.git) blender
+git clone https://github.com/lsjllxhc/Blender-DLSS5-fork.git blender
 cd blender
 
 :: 2. Fetch Blender 5.3's official Windows x64 precompiled libraries into lib\windows_x64
-git clone --depth 1 --branch blender-v5.3-release [https://projects.blender.org/blender/lib-windows_x64.git](https://projects.blender.org/blender/lib-windows_x64.git) lib/windows_x64
+git clone --depth 1 --branch blender-v5.3-release https://projects.blender.org/blender/lib-windows_x64.git lib/windows_x64
 
 :: 3. Generate Ninja build files and build/install
 make.bat full ninja 2022 nobuild
