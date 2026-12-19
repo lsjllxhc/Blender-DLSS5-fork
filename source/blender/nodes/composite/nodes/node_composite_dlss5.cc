@@ -6,16 +6,23 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
 #include <mutex>
+#include <new>
 #include <string>
 #include <vector>
 
+#include "BLI_index_range.hh"
 #include "BLI_math_base.hh"
+#include "BLI_math_half.hh"
 #include "BLI_math_vector.hh"
 #include "BLI_math_vector_types.hh"
 #include "BLI_memory_utils.hh"
 #include "BLI_path_utils.hh"
 #include "BLI_string.hh"
+#include "BLI_task.hh"
 
 #include "BLT_lang.hh"
 #include "BLT_translation.hh"
@@ -30,6 +37,9 @@
 #include "BKE_global.hh"
 #include "BKE_main.hh"
 #include "BKE_scene.hh"
+
+#include "GPU_state.hh"
+#include "GPU_texture.hh"
 
 #include "IMB_colormanagement.hh"
 
@@ -312,6 +322,76 @@ HistoryTracker &history_tracker()
   return tracker;
 }
 
+/* 64-byte aligned, uninitialized POD scratch buffer reused across frames to avoid
+ * ~200 MB/frame std::vector zero-init allocations and OS page-fault churn. */
+template<typename T> struct RawPodBuffer {
+  T *ptr = nullptr;
+  size_t cap = 0;
+
+  RawPodBuffer() = default;
+  RawPodBuffer(const RawPodBuffer &) = delete;
+  RawPodBuffer &operator=(const RawPodBuffer &) = delete;
+
+  ~RawPodBuffer()
+  {
+    if (ptr != nullptr) {
+      ::operator delete(ptr, std::align_val_t(64));
+    }
+  }
+
+  T *ensure(const size_t count)
+  {
+    const bool oversize = (count > 0 && cap > count * 4 && cap * sizeof(T) > (64ULL << 20));
+    if (count > cap || oversize) {
+      if (ptr != nullptr) {
+        ::operator delete(ptr, std::align_val_t(64));
+        ptr = nullptr;
+        cap = 0;
+      }
+      if (count > 0) {
+        ptr = static_cast<T *>(::operator new(count * sizeof(T), std::align_val_t(64)));
+        cap = count;
+      }
+    }
+    return ptr;
+  }
+};
+
+struct StreamScratch {
+  std::mutex mutex;
+  RawPodBuffer<uint8_t> disp_in_u8;
+  RawPodBuffer<uint8_t> disp_out_u8;
+  RawPodBuffer<float> depth_buf;
+  RawPodBuffer<float> motion_buf;
+
+  /* Native-precision GPU readback/upload buffers (bypassing 40 MB CPU Result copies). */
+  RawPodBuffer<uint16_t> color_f16;
+  RawPodBuffer<float> color_f32;
+  RawPodBuffer<uint16_t> out_f16;
+  RawPodBuffer<float> out_f32;
+  RawPodBuffer<uint16_t> depth_raw_f16;
+  RawPodBuffer<float> depth_raw_f32;
+  RawPodBuffer<uint16_t> motion_raw_f16;
+  RawPodBuffer<float> motion_raw_f32;
+  RawPodBuffer<uint16_t> mask_raw_f16;
+  RawPodBuffer<float> mask_raw_f32;
+};
+
+StreamScratch &stream_scratch(const int stream)
+{
+  static StreamScratch scratches[2];
+  return scratches[(stream == 1) ? 1 : 0];
+}
+
+bool profile_logging_enabled()
+{
+  static const bool enabled = []() {
+    const char *env = std::getenv("BLENDLSS5_PROFILE");
+    return env != nullptr && env[0] != '\0' && env[0] != '0';
+  }();
+  return enabled;
+}
+
 inline float sanitize_linear(const float v)
 {
   if (std::isnan(v)) {
@@ -427,133 +507,7 @@ class DLSS5Operation : public NodeOperation {
     char abs_dll_path[FILE_MAX];
     STRNCPY(abs_dll_path, configured_dll.c_str());
 
-    Result cpu_image = this->context().create_result(input_image.type());
-    Result cpu_depth = this->context().create_result(ResultType::Float);
-    Result cpu_motion = this->context().create_result(ResultType::Float4);
-    Result cpu_mask = this->context().create_result(ResultType::Float);
-    BLI_SCOPED_DEFER([&]() {
-      cpu_image.release();
-      cpu_depth.release();
-      cpu_motion.release();
-      cpu_mask.release();
-    });
-
-    if (use_gpu) {
-      Result downloaded = input_image.download_to_cpu();
-      cpu_image.share_data(downloaded);
-      downloaded.release();
-    }
-    else {
-      cpu_image.share_data(input_image);
-    }
-
-    const bool has_mask_image = !mask_is_scalar && input_mask.domain().data_size == size;
-    if (has_mask_image) {
-      if (use_gpu) {
-        Result downloaded = input_mask.download_to_cpu();
-        cpu_mask.share_data(downloaded);
-        downloaded.release();
-      }
-      else {
-        cpu_mask.share_data(input_mask);
-      }
-    }
-
-    const size_t pixel_count = static_cast<size_t>(size.x) * static_cast<size_t>(size.y);
-
-    /* Optional Depth guide (convert Blender Z distance to D3D device depth 0..1). */
-    std::vector<float> depth_buf;
-    const Result &input_depth = this->get_input("Depth");
-    if (!input_depth.is_single_value() && input_depth.domain().data_size == size) {
-      if (use_gpu) {
-        Result downloaded = input_depth.download_to_cpu();
-        cpu_depth.share_data(downloaded);
-        downloaded.release();
-      }
-      else {
-        cpu_depth.share_data(input_depth);
-      }
-
-      float near_clip = 0.1f;
-      float far_clip = 1000.0f;
-      const Camera *camera = this->get_camera();
-      if (camera != nullptr) {
-        near_clip = std::max(camera->clip_start, 1e-4f);
-        far_clip = std::max(camera->clip_end, near_clip + 1e-3f);
-      }
-
-      depth_buf.resize(pixel_count);
-      parallel_for(size, [&](const int2 texel) {
-        float z = cpu_depth.load_pixel<float>(texel);
-        if (!std::isfinite(z)) {
-          z = far_clip;
-        }
-        const float denom = std::max(z, 1e-6f) * (far_clip - near_clip);
-        const float d = std::clamp(far_clip * (z - near_clip) / denom, 0.0f, 1.0f);
-        depth_buf[static_cast<size_t>(texel.y) * size.x + texel.x] = d;
-      });
-    }
-
-    /* Optional Motion guide (Blender Vector pass XY -> D3D +Y down pixel offset to prev frame). */
-    std::vector<float> motion_buf;
-    const Result &input_motion = this->get_input("Motion");
-    if (!input_motion.is_single_value() && input_motion.domain().data_size == size) {
-      if (use_gpu) {
-        Result downloaded = input_motion.download_to_cpu();
-        cpu_motion.share_data(downloaded);
-        downloaded.release();
-      }
-      else {
-        cpu_motion.share_data(input_motion);
-      }
-
-      const bool invert_motion = this->get_input("Invert Motion").get_single_value_default<bool>();
-      const float sign = invert_motion ? -1.0f : 1.0f;
-
-      motion_buf.resize(pixel_count * 2);
-      parallel_for(size, [&](const int2 texel) {
-        const float4 v = cpu_motion.load_pixel<float4>(texel);
-        const size_t idx = (static_cast<size_t>(texel.y) * size.x + texel.x) * 2;
-        motion_buf[idx + 0] = std::isfinite(v.x) ? (v.x * sign) : 0.0f;
-        motion_buf[idx + 1] = std::isfinite(v.y) ? (-v.y * sign) : 0.0f;
-      });
-    }
-
-    /* Convert scene-linear input to display-referred RGBA8 using the scene's OCIO view transform. */
-    const Scene &scene = this->context().get_scene();
-    ColormanageProcessor fwd_processor = ColormanageProcessor::display_processor_new(
-        &scene.view_settings, &scene.display_settings, DISPLAY_SPACE_IMAGE_OUTPUT, false);
-    ColormanageProcessor inv_processor = ColormanageProcessor::display_processor_new(
-        &scene.view_settings, &scene.display_settings, DISPLAY_SPACE_IMAGE_OUTPUT, true);
-
-    std::vector<float> linear_src(pixel_count * 4);
-    std::vector<float> work_rgba(pixel_count * 4);
-    parallel_for(size, [&](const int2 texel) {
-      const Color c = cpu_image.load_pixel<Color>(texel);
-      const size_t idx = (static_cast<size_t>(texel.y) * size.x + texel.x) * 4;
-      linear_src[idx + 0] = c.r;
-      linear_src[idx + 1] = c.g;
-      linear_src[idx + 2] = c.b;
-      linear_src[idx + 3] = c.a;
-
-      work_rgba[idx + 0] = sanitize_linear(c.r);
-      work_rgba[idx + 1] = sanitize_linear(c.g);
-      work_rgba[idx + 2] = sanitize_linear(c.b);
-      work_rgba[idx + 3] = 1.0f;
-    });
-
-    fwd_processor.apply(work_rgba.data(), size.x, size.y, 4, false);
-
-    std::vector<uint8_t> disp_in_u8(pixel_count * 4);
-    parallel_for(size, [&](const int2 texel) {
-      const size_t idx = (static_cast<size_t>(texel.y) * size.x + texel.x) * 4;
-      disp_in_u8[idx + 0] = float_to_u8(work_rgba[idx + 0]);
-      disp_in_u8[idx + 1] = float_to_u8(work_rgba[idx + 1]);
-      disp_in_u8[idx + 2] = float_to_u8(work_rgba[idx + 2]);
-      disp_in_u8[idx + 3] = 255;
-    });
-
-    /* Read all DLSS 5 node parameters. */
+    /* Read all DLSS 5 node parameters upfront so preparation and reduction fuse into one pass. */
     const bool use_skin = this->get_input("Custom Skin Detail").get_single_value_default<bool>();
     const float motion_scale = this->get_input("Motion Scale").get_single_value_default<float>();
     const int mask_blend_menu =
@@ -595,17 +549,300 @@ class DLSS5Operation : public NodeOperation {
     const float max_brighten_ratio =
         std::max(this->get_input("Max Brighten Ratio").get_single_value_default<float>(), 0.0f);
 
-    /* Optional mean display luminance for automatic scene-cut detection. */
-    float mean_luma = -1.0f;
-    if (cut_threshold > 0.0f) {
-      double luma_sum = 0.0;
-      for (size_t i = 0; i < pixel_count; ++i) {
-        const size_t idx = i * 4;
-        luma_sum += 0.2126 * disp_in_u8[idx + 0] + 0.7152 * disp_in_u8[idx + 1] +
-                    0.0722 * disp_in_u8[idx + 2];
+    const Result &input_depth = this->get_input("Depth");
+    const Result &input_motion = this->get_input("Motion");
+    const bool has_mask_image = !mask_is_scalar && input_mask.domain().data_size == size;
+    const bool has_depth = !input_depth.is_single_value() && input_depth.domain().data_size == size;
+    const bool has_motion = !input_motion.is_single_value() &&
+                            input_motion.domain().data_size == size;
+
+    const size_t pixel_count = static_cast<size_t>(size.x) * static_cast<size_t>(size.y);
+
+    StreamScratch &scratch = stream_scratch(stream);
+    std::unique_lock<std::mutex> scratch_lock(scratch.mutex);
+
+    /* Fallback CPU Results are allocated only if an external GPU texture has an unusual format. */
+    Result fallback_image = this->context().create_result(input_image.type());
+    Result fallback_depth = this->context().create_result(ResultType::Float);
+    Result fallback_motion = this->context().create_result(ResultType::Float4);
+    Result fallback_mask = this->context().create_result(ResultType::Float);
+    BLI_SCOPED_DEFER([&]() {
+      fallback_image.release();
+      fallback_depth.release();
+      fallback_motion.release();
+      fallback_mask.release();
+    });
+
+    const float *src_color_f32 = nullptr;
+    const uint16_t *src_color_f16 = nullptr;
+    const float *src_depth_f32 = nullptr;
+    const uint16_t *src_depth_f16 = nullptr;
+    const float *src_motion_f32 = nullptr;
+    const uint16_t *src_motion_f16 = nullptr;
+    const float *src_mask_f32 = nullptr;
+    const uint16_t *src_mask_f16 = nullptr;
+
+    if (use_gpu) {
+      GPU_memory_barrier(GPU_BARRIER_TEXTURE_UPDATE);
+
+      {
+        gpu::Texture *tex = input_image.gpu_texture();
+        const gpu::TextureFormat fmt = GPU_texture_format(tex);
+        if (fmt == gpu::TextureFormat::SFLOAT_16_16_16_16) {
+          uint16_t *buf = scratch.color_f16.ensure(pixel_count * 4);
+          GPU_texture_read(tex, GPU_DATA_HALF_FLOAT, 0, buf);
+          src_color_f16 = buf;
+        }
+        else if (fmt == gpu::TextureFormat::SFLOAT_32_32_32_32) {
+          float *buf = scratch.color_f32.ensure(pixel_count * 4);
+          GPU_texture_read(tex, GPU_DATA_FLOAT, 0, buf);
+          src_color_f32 = buf;
+        }
+        else {
+          Result downloaded = input_image.download_to_cpu();
+          fallback_image.share_data(downloaded);
+          downloaded.release();
+          src_color_f32 = static_cast<const float *>(fallback_image.cpu_data().data());
+        }
       }
-      mean_luma = static_cast<float>(luma_sum / (255.0 * static_cast<double>(pixel_count)));
+
+      if (has_mask_image) {
+        gpu::Texture *tex = input_mask.gpu_texture();
+        const gpu::TextureFormat fmt = GPU_texture_format(tex);
+        if (fmt == gpu::TextureFormat::SFLOAT_16) {
+          uint16_t *buf = scratch.mask_raw_f16.ensure(pixel_count);
+          GPU_texture_read(tex, GPU_DATA_HALF_FLOAT, 0, buf);
+          src_mask_f16 = buf;
+        }
+        else if (fmt == gpu::TextureFormat::SFLOAT_32) {
+          float *buf = scratch.mask_raw_f32.ensure(pixel_count);
+          GPU_texture_read(tex, GPU_DATA_FLOAT, 0, buf);
+          src_mask_f32 = buf;
+        }
+        else {
+          Result downloaded = input_mask.download_to_cpu();
+          fallback_mask.share_data(downloaded);
+          downloaded.release();
+          src_mask_f32 = static_cast<const float *>(fallback_mask.cpu_data().data());
+        }
+      }
+
+      if (has_depth) {
+        gpu::Texture *tex = input_depth.gpu_texture();
+        const gpu::TextureFormat fmt = GPU_texture_format(tex);
+        if (fmt == gpu::TextureFormat::SFLOAT_16) {
+          uint16_t *buf = scratch.depth_raw_f16.ensure(pixel_count);
+          GPU_texture_read(tex, GPU_DATA_HALF_FLOAT, 0, buf);
+          src_depth_f16 = buf;
+        }
+        else if (fmt == gpu::TextureFormat::SFLOAT_32) {
+          float *buf = scratch.depth_raw_f32.ensure(pixel_count);
+          GPU_texture_read(tex, GPU_DATA_FLOAT, 0, buf);
+          src_depth_f32 = buf;
+        }
+        else {
+          Result downloaded = input_depth.download_to_cpu();
+          fallback_depth.share_data(downloaded);
+          downloaded.release();
+          src_depth_f32 = static_cast<const float *>(fallback_depth.cpu_data().data());
+        }
+      }
+
+      if (has_motion) {
+        gpu::Texture *tex = input_motion.gpu_texture();
+        const gpu::TextureFormat fmt = GPU_texture_format(tex);
+        if (fmt == gpu::TextureFormat::SFLOAT_16_16_16_16) {
+          uint16_t *buf = scratch.motion_raw_f16.ensure(pixel_count * 4);
+          GPU_texture_read(tex, GPU_DATA_HALF_FLOAT, 0, buf);
+          src_motion_f16 = buf;
+        }
+        else if (fmt == gpu::TextureFormat::SFLOAT_32_32_32_32) {
+          float *buf = scratch.motion_raw_f32.ensure(pixel_count * 4);
+          GPU_texture_read(tex, GPU_DATA_FLOAT, 0, buf);
+          src_motion_f32 = buf;
+        }
+        else {
+          Result downloaded = input_motion.download_to_cpu();
+          fallback_motion.share_data(downloaded);
+          downloaded.release();
+          src_motion_f32 = static_cast<const float *>(fallback_motion.cpu_data().data());
+        }
+      }
     }
+    else {
+      src_color_f32 = static_cast<const float *>(input_image.cpu_data().data());
+      if (has_mask_image) {
+        src_mask_f32 = static_cast<const float *>(input_mask.cpu_data().data());
+      }
+      if (has_depth) {
+        src_depth_f32 = static_cast<const float *>(input_depth.cpu_data().data());
+      }
+      if (has_motion) {
+        src_motion_f32 = static_cast<const float *>(input_motion.cpu_data().data());
+      }
+    }
+
+    float near_clip = 0.1f;
+    float far_clip = 1000.0f;
+    if (has_depth) {
+      const Camera *camera = this->get_camera();
+      if (camera != nullptr) {
+        near_clip = std::max(camera->clip_start, 1e-4f);
+        far_clip = std::max(camera->clip_end, near_clip + 1e-3f);
+      }
+    }
+
+    const bool invert_motion = has_motion ?
+                                   this->get_input("Invert Motion").get_single_value_default<bool>() :
+                                   false;
+    const float motion_sign = invert_motion ? -1.0f : 1.0f;
+
+    /* Convert scene-linear input to display-referred RGBA8 using the scene's OCIO view transform,
+     * fused across L1/L2-resident scanline strips on all CPU threads. */
+    const Scene &scene = this->context().get_scene();
+    ColormanageProcessor fwd_processor = ColormanageProcessor::display_processor_new(
+        &scene.view_settings, &scene.display_settings, DISPLAY_SPACE_IMAGE_OUTPUT, false);
+    ColormanageProcessor inv_processor = ColormanageProcessor::display_processor_new(
+        &scene.view_settings, &scene.display_settings, DISPLAY_SPACE_IMAGE_OUTPUT, true);
+    const bool fwd_noop = fwd_processor.is_noop();
+    const bool inv_noop = inv_processor.is_noop();
+
+    uint8_t *disp_in_u8 = scratch.disp_in_u8.ensure(pixel_count * 4);
+    uint8_t *disp_out_u8 = scratch.disp_out_u8.ensure(pixel_count * 4);
+    float *depth_ptr = has_depth ? scratch.depth_buf.ensure(pixel_count) : nullptr;
+    float *motion_ptr = has_motion ? scratch.motion_buf.ensure(pixel_count * 2) : nullptr;
+
+    const bool need_luma = (cut_threshold > 0.0f);
+    const int w = size.x;
+    const int64_t strip_grain = std::max<int64_t>(1, std::min<int64_t>(8, size.y));
+
+    const double total_luma_sum = threading::parallel_reduce(
+        IndexRange(size.y),
+        strip_grain,
+        0.0,
+        [&](const IndexRange y_range, double luma_acc) -> double {
+          std::vector<float> row_work(static_cast<size_t>(w) * 4);
+          std::vector<float> row_src;
+          if (src_color_f16 != nullptr) {
+            row_src.resize(static_cast<size_t>(w) * 4);
+          }
+          std::vector<float> row_dep;
+          if (has_depth && src_depth_f16 != nullptr) {
+            row_dep.resize(static_cast<size_t>(w));
+          }
+          std::vector<float> row_mot;
+          if (has_motion && src_motion_f16 != nullptr) {
+            row_mot.resize(static_cast<size_t>(w) * 4);
+          }
+
+          for (const int64_t y : y_range) {
+            const size_t row_px = static_cast<size_t>(y) * static_cast<size_t>(w);
+
+            const float *lin_row = nullptr;
+            if (src_color_f32 != nullptr) {
+              lin_row = src_color_f32 + row_px * 4;
+            }
+            else {
+              math::half_to_float_array(
+                  src_color_f16 + row_px * 4, row_src.data(), static_cast<size_t>(w) * 4);
+              lin_row = row_src.data();
+            }
+
+            for (int x = 0; x < w; ++x) {
+              const size_t i = static_cast<size_t>(x) * 4;
+              row_work[i + 0] = sanitize_linear(lin_row[i + 0]);
+              row_work[i + 1] = sanitize_linear(lin_row[i + 1]);
+              row_work[i + 2] = sanitize_linear(lin_row[i + 2]);
+              row_work[i + 3] = 1.0f;
+            }
+
+            if (!fwd_noop) {
+              fwd_processor.apply(row_work.data(), w, 1, 4, false);
+            }
+
+            uint8_t *u8_row = disp_in_u8 + row_px * 4;
+            if (need_luma) {
+              uint64_t sum_r = 0;
+              uint64_t sum_g = 0;
+              uint64_t sum_b = 0;
+              for (int x = 0; x < w; ++x) {
+                const size_t i = static_cast<size_t>(x) * 4;
+                const uint8_t r8 = float_to_u8(row_work[i + 0]);
+                const uint8_t g8 = float_to_u8(row_work[i + 1]);
+                const uint8_t b8 = float_to_u8(row_work[i + 2]);
+                u8_row[i + 0] = r8;
+                u8_row[i + 1] = g8;
+                u8_row[i + 2] = b8;
+                u8_row[i + 3] = 255;
+                sum_r += r8;
+                sum_g += g8;
+                sum_b += b8;
+              }
+              luma_acc += 0.2126 * static_cast<double>(sum_r) +
+                          0.7152 * static_cast<double>(sum_g) +
+                          0.0722 * static_cast<double>(sum_b);
+            }
+            else {
+              for (int x = 0; x < w; ++x) {
+                const size_t i = static_cast<size_t>(x) * 4;
+                u8_row[i + 0] = float_to_u8(row_work[i + 0]);
+                u8_row[i + 1] = float_to_u8(row_work[i + 1]);
+                u8_row[i + 2] = float_to_u8(row_work[i + 2]);
+                u8_row[i + 3] = 255;
+              }
+            }
+
+            if (has_depth) {
+              const float *dep_in = nullptr;
+              if (src_depth_f32 != nullptr) {
+                dep_in = src_depth_f32 + row_px;
+              }
+              else {
+                math::half_to_float_array(
+                    src_depth_f16 + row_px, row_dep.data(), static_cast<size_t>(w));
+                dep_in = row_dep.data();
+              }
+              float *dep_out = depth_ptr + row_px;
+              const float clip_span = far_clip - near_clip;
+              for (int x = 0; x < w; ++x) {
+                float z = dep_in[x];
+                if (!std::isfinite(z)) {
+                  z = far_clip;
+                }
+                const float denom = std::max(z, 1e-6f) * clip_span;
+                dep_out[x] = std::clamp(far_clip * (z - near_clip) / denom, 0.0f, 1.0f);
+              }
+            }
+
+            if (has_motion) {
+              const float *mot_in = nullptr;
+              if (src_motion_f32 != nullptr) {
+                mot_in = src_motion_f32 + row_px * 4;
+              }
+              else {
+                math::half_to_float_array(
+                    src_motion_f16 + row_px * 4, row_mot.data(), static_cast<size_t>(w) * 4);
+                mot_in = row_mot.data();
+              }
+              float *mot_out = motion_ptr + row_px * 2;
+              for (int x = 0; x < w; ++x) {
+                const float vx = mot_in[static_cast<size_t>(x) * 4 + 0];
+                const float vy = mot_in[static_cast<size_t>(x) * 4 + 1];
+                mot_out[static_cast<size_t>(x) * 2 + 0] = std::isfinite(vx) ? (vx * motion_sign) :
+                                                                              0.0f;
+                mot_out[static_cast<size_t>(x) * 2 + 1] = std::isfinite(vy) ? (-vy * motion_sign) :
+                                                                              0.0f;
+              }
+            }
+          }
+          return luma_acc;
+        },
+        std::plus<double>());
+
+    const float mean_luma = need_luma ?
+                                static_cast<float>(total_luma_sum /
+                                                   (255.0 * static_cast<double>(pixel_count))) :
+                                -1.0f;
 
     const int frame = this->context().get_frame_number();
     const std::string dll_path_str(abs_dll_path);
@@ -624,10 +861,6 @@ class DLSS5Operation : public NodeOperation {
       reset_history = force_reset || !use_temporal || !consecutive || scene_cut;
     }
 
-    std::vector<uint8_t> disp_out_u8(pixel_count * 4);
-    const float *depth_ptr = depth_buf.empty() ? nullptr : depth_buf.data();
-    const float *motion_ptr = motion_buf.empty() ? nullptr : motion_buf.data();
-
     const auto t_prep_done = std::chrono::steady_clock::now();
 
     dlss5::ProcessResult dlss_res;
@@ -637,13 +870,13 @@ class DLSS5Operation : public NodeOperation {
         dlss_res = dlss5::process_frame(dll_path_str,
                                         size.x,
                                         size.y,
-                                        disp_in_u8.data(),
+                                        disp_in_u8,
                                         depth_ptr,
                                         nullptr,
                                         w_idx == 0,
                                         stream,
                                         dlss_settings,
-                                        disp_out_u8.data());
+                                        disp_out_u8);
         if (!dlss_res.ok) {
           break;
         }
@@ -677,13 +910,13 @@ class DLSS5Operation : public NodeOperation {
     dlss_res = dlss5::process_frame(dll_path_str,
                                     size.x,
                                     size.y,
-                                    disp_in_u8.data(),
+                                    disp_in_u8,
                                     depth_ptr,
                                     motion_ptr,
                                     eval_reset,
                                     stream,
                                     dlss_settings,
-                                    disp_out_u8.data());
+                                    disp_out_u8);
     const auto t_dlss_done = std::chrono::steady_clock::now();
 
     if (!dlss_res.ok) {
@@ -724,97 +957,219 @@ class DLSS5Operation : public NodeOperation {
       h.dll_path = dll_path_str;
     }
 
-    /* Map DLSS 5 output back to scene-linear space. */
-    std::vector<float> inv_out(pixel_count * 4);
-    parallel_for(size, [&](const int2 texel) {
-      const size_t idx = (static_cast<size_t>(texel.y) * size.x + texel.x) * 4;
-      inv_out[idx + 0] = static_cast<float>(disp_out_u8[idx + 0]) / 255.0f;
-      inv_out[idx + 1] = static_cast<float>(disp_out_u8[idx + 1]) / 255.0f;
-      inv_out[idx + 2] = static_cast<float>(disp_out_u8[idx + 2]) / 255.0f;
-      inv_out[idx + 3] = 1.0f;
-    });
-    inv_processor.apply(inv_out.data(), size.x, size.y, 4, false);
-
-    std::vector<float> inv_in;
-    if (preserve_hdr) {
-      inv_in.resize(pixel_count * 4);
-      parallel_for(size, [&](const int2 texel) {
-        const size_t idx = (static_cast<size_t>(texel.y) * size.x + texel.x) * 4;
-        inv_in[idx + 0] = static_cast<float>(disp_in_u8[idx + 0]) / 255.0f;
-        inv_in[idx + 1] = static_cast<float>(disp_in_u8[idx + 1]) / 255.0f;
-        inv_in[idx + 2] = static_cast<float>(disp_in_u8[idx + 2]) / 255.0f;
-        inv_in[idx + 3] = 1.0f;
-      });
-      inv_processor.apply(inv_in.data(), size.x, size.y, 4, false);
-    }
-
-    auto write_to_result = [&](Result &target) {
-      parallel_for(size, [&](const int2 texel) {
-        const size_t idx = (static_cast<size_t>(texel.y) * size.x + texel.x) * 4;
-        const float3 orig(linear_src[idx + 0], linear_src[idx + 1], linear_src[idx + 2]);
-        float3 dlss_rgb;
-        if (preserve_hdr) {
-          dlss_rgb.x = std::max(orig.x + (inv_out[idx + 0] - inv_in[idx + 0]), 0.0f);
-          dlss_rgb.y = std::max(orig.y + (inv_out[idx + 1] - inv_in[idx + 1]), 0.0f);
-          dlss_rgb.z = std::max(orig.z + (inv_out[idx + 2] - inv_in[idx + 2]), 0.0f);
-        }
-        else {
-          dlss_rgb.x = std::max(inv_out[idx + 0], 0.0f);
-          dlss_rgb.y = std::max(inv_out[idx + 1], 0.0f);
-          dlss_rgb.z = std::max(inv_out[idx + 2], 0.0f);
-        }
-
-        if (color_strength < 0.9999f) {
-          const float orig_arr[3] = {orig.x, orig.y, orig.z};
-          const float dlss_arr[3] = {dlss_rgb.x, dlss_rgb.y, dlss_rgb.z};
-          const float l_orig = IMB_colormanagement_get_luminance(orig_arr);
-          const float l_new = IMB_colormanagement_get_luminance(dlss_arr);
-          float3 luma_only;
-          if (l_orig > 1e-4f) {
-            const float ratio = std::min(l_new / l_orig, 4.0f);
-            luma_only = orig * ratio;
-          }
-          else {
-            const float dl = std::max(l_new - l_orig, 0.0f);
-            luma_only = orig + float3(dl);
-          }
-          dlss_rgb = math::interpolate(luma_only, dlss_rgb, color_strength);
-        }
-
-        if (max_brighten_ratio > 0.0f) {
-          const float orig_arr[3] = {orig.x, orig.y, orig.z};
-          const float cur_arr[3] = {dlss_rgb.x, dlss_rgb.y, dlss_rgb.z};
-          const float l_orig = IMB_colormanagement_get_luminance(orig_arr);
-          const float l_cur = IMB_colormanagement_get_luminance(cur_arr);
-          const float max_l = std::max(l_orig, 0.01f) * max_brighten_ratio;
-          if (l_cur > max_l && l_cur > 1e-6f) {
-            dlss_rgb *= (max_l / l_cur);
-          }
-        }
-
-        const float m = has_mask_image ?
-                            std::clamp(cpu_mask.load_pixel<float>(texel), 0.0f, 1.0f) :
-                            scalar_mask;
-        const float3 final_rgb = (m < 0.9999f) ? math::interpolate(orig, dlss_rgb, m) : dlss_rgb;
-        const float a = linear_src[idx + 3];
-        target.store_pixel(texel, Color(final_rgb.x, final_rgb.y, final_rgb.z, a));
-      });
-    };
-
+    /* Map DLSS 5 output back to scene-linear space across L1/L2-resident scanline strips,
+     * skipping inverse OCIO evaluation on masked-out or unchanged pixels. */
+    float *dst_f32 = nullptr;
+    uint16_t *dst_f16 = nullptr;
+    Result fallback_cpu_output = this->context().create_result(output_image.type(),
+                                                               output_image.precision());
+    bool use_fallback_upload = false;
     if (use_gpu) {
-      Result cpu_output = this->context().create_result(output_image.type(),
-                                                        output_image.precision());
-      cpu_output.allocate_texture(domain, false, ResultStorageType::CPUImage);
-      write_to_result(cpu_output);
-      Result gpu_output = cpu_output.upload_to_gpu(true);
-      output_image.share_data(gpu_output);
-      gpu_output.release();
-      cpu_output.release();
+      output_image.allocate_texture(domain);
+      const gpu::TextureFormat out_fmt = GPU_texture_format(output_image.gpu_texture());
+      if (out_fmt == gpu::TextureFormat::SFLOAT_16_16_16_16) {
+        dst_f16 = scratch.out_f16.ensure(pixel_count * 4);
+      }
+      else if (out_fmt == gpu::TextureFormat::SFLOAT_32_32_32_32) {
+        dst_f32 = scratch.out_f32.ensure(pixel_count * 4);
+      }
+      else {
+        use_fallback_upload = true;
+        output_image.free();
+        fallback_cpu_output.allocate_texture(domain, false, ResultStorageType::CPUImage);
+        dst_f32 = static_cast<float *>(fallback_cpu_output.cpu_data_for_write().data());
+      }
     }
     else {
       output_image.allocate_texture(domain);
-      write_to_result(output_image);
+      dst_f32 = static_cast<float *>(output_image.cpu_data_for_write().data());
     }
+
+    auto finalize_pixel = [&](const float3 &orig,
+                              const float orig_a,
+                              float3 dlss_rgb,
+                              const float m,
+                              float *dst_px) {
+      if (color_strength < 0.9999f) {
+        const float orig_arr[3] = {orig.x, orig.y, orig.z};
+        const float dlss_arr[3] = {dlss_rgb.x, dlss_rgb.y, dlss_rgb.z};
+        const float l_orig = IMB_colormanagement_get_luminance(orig_arr);
+        const float l_new = IMB_colormanagement_get_luminance(dlss_arr);
+        float3 luma_only;
+        if (l_orig > 1e-4f) {
+          const float ratio = std::min(l_new / l_orig, 4.0f);
+          luma_only = orig * ratio;
+        }
+        else {
+          const float dl = std::max(l_new - l_orig, 0.0f);
+          luma_only = orig + float3(dl);
+        }
+        dlss_rgb = math::interpolate(luma_only, dlss_rgb, color_strength);
+      }
+
+      if (max_brighten_ratio > 0.0f) {
+        const float orig_arr[3] = {orig.x, orig.y, orig.z};
+        const float cur_arr[3] = {dlss_rgb.x, dlss_rgb.y, dlss_rgb.z};
+        const float l_orig = IMB_colormanagement_get_luminance(orig_arr);
+        const float l_cur = IMB_colormanagement_get_luminance(cur_arr);
+        const float max_l = std::max(l_orig, 0.01f) * max_brighten_ratio;
+        if (l_cur > max_l && l_cur > 1e-6f) {
+          dlss_rgb *= (max_l / l_cur);
+        }
+      }
+
+      const float3 final_rgb = (m < 0.9999f) ? math::interpolate(orig, dlss_rgb, m) : dlss_rgb;
+      dst_px[0] = final_rgb.x;
+      dst_px[1] = final_rgb.y;
+      dst_px[2] = final_rgb.z;
+      dst_px[3] = orig_a;
+    };
+
+    threading::parallel_for(IndexRange(size.y), strip_grain, [&](const IndexRange y_range) {
+      std::vector<float> row_inv_out(static_cast<size_t>(w) * 4);
+      std::vector<float> row_inv_in;
+      if (preserve_hdr) {
+        row_inv_in.resize(static_cast<size_t>(w) * 4);
+      }
+      std::vector<int> active_x(static_cast<size_t>(w));
+      std::vector<float> row_src;
+      if (src_color_f16 != nullptr) {
+        row_src.resize(static_cast<size_t>(w) * 4);
+      }
+      std::vector<float> row_mask;
+      if (has_mask_image && src_mask_f16 != nullptr) {
+        row_mask.resize(static_cast<size_t>(w));
+      }
+      std::vector<float> row_dst;
+      if (dst_f16 != nullptr) {
+        row_dst.resize(static_cast<size_t>(w) * 4);
+      }
+
+      for (const int64_t y : y_range) {
+        const size_t row_px = static_cast<size_t>(y) * static_cast<size_t>(w);
+
+        const float *lin_row = nullptr;
+        if (src_color_f32 != nullptr) {
+          lin_row = src_color_f32 + row_px * 4;
+        }
+        else {
+          math::half_to_float_array(
+              src_color_f16 + row_px * 4, row_src.data(), static_cast<size_t>(w) * 4);
+          lin_row = row_src.data();
+        }
+
+        const float *mask_row = nullptr;
+        if (has_mask_image) {
+          if (src_mask_f32 != nullptr) {
+            mask_row = src_mask_f32 + row_px;
+          }
+          else {
+            math::half_to_float_array(
+                src_mask_f16 + row_px, row_mask.data(), static_cast<size_t>(w));
+            mask_row = row_mask.data();
+          }
+        }
+
+        float *out_row = (dst_f32 != nullptr) ? (dst_f32 + row_px * 4) : row_dst.data();
+        const uint8_t *u8_out = disp_out_u8 + row_px * 4;
+        const uint8_t *u8_in = disp_in_u8 + row_px * 4;
+
+        int active_len = 0;
+        for (int x = 0; x < w; ++x) {
+          const size_t px4 = static_cast<size_t>(x) * 4;
+          const float *op = lin_row + px4;
+          const float m = has_mask_image ? std::clamp(mask_row[x], 0.0f, 1.0f) : scalar_mask;
+          if (m <= 0.0f) {
+            out_row[px4 + 0] = op[0];
+            out_row[px4 + 1] = op[1];
+            out_row[px4 + 2] = op[2];
+            out_row[px4 + 3] = op[3];
+            continue;
+          }
+
+          const uint8_t *po = u8_out + px4;
+          const uint8_t *pi = u8_in + px4;
+          if (preserve_hdr && po[0] == pi[0] && po[1] == pi[1] && po[2] == pi[2]) {
+            const float3 orig(op[0], op[1], op[2]);
+            const float3 dlss_rgb(
+                std::max(orig.x, 0.0f), std::max(orig.y, 0.0f), std::max(orig.z, 0.0f));
+            finalize_pixel(orig, op[3], dlss_rgb, m, out_row + px4);
+            continue;
+          }
+
+          const size_t k4 = static_cast<size_t>(active_len) * 4;
+          active_x[active_len] = x;
+          row_inv_out[k4 + 0] = static_cast<float>(po[0]) / 255.0f;
+          row_inv_out[k4 + 1] = static_cast<float>(po[1]) / 255.0f;
+          row_inv_out[k4 + 2] = static_cast<float>(po[2]) / 255.0f;
+          row_inv_out[k4 + 3] = 1.0f;
+          if (preserve_hdr) {
+            row_inv_in[k4 + 0] = static_cast<float>(pi[0]) / 255.0f;
+            row_inv_in[k4 + 1] = static_cast<float>(pi[1]) / 255.0f;
+            row_inv_in[k4 + 2] = static_cast<float>(pi[2]) / 255.0f;
+            row_inv_in[k4 + 3] = 1.0f;
+          }
+          ++active_len;
+        }
+
+        if (active_len > 0) {
+          if (!inv_noop) {
+            inv_processor.apply(row_inv_out.data(), active_len, 1, 4, false);
+            if (preserve_hdr) {
+              inv_processor.apply(row_inv_in.data(), active_len, 1, 4, false);
+            }
+          }
+
+          for (int k = 0; k < active_len; ++k) {
+            const int x = active_x[k];
+            const size_t px4 = static_cast<size_t>(x) * 4;
+            const size_t k4 = static_cast<size_t>(k) * 4;
+            const float *op = lin_row + px4;
+            const float3 orig(op[0], op[1], op[2]);
+            const float m = has_mask_image ? std::clamp(mask_row[x], 0.0f, 1.0f) : scalar_mask;
+
+            float3 dlss_rgb;
+            if (preserve_hdr) {
+              dlss_rgb.x = std::max(orig.x + (row_inv_out[k4 + 0] - row_inv_in[k4 + 0]), 0.0f);
+              dlss_rgb.y = std::max(orig.y + (row_inv_out[k4 + 1] - row_inv_in[k4 + 1]), 0.0f);
+              dlss_rgb.z = std::max(orig.z + (row_inv_out[k4 + 2] - row_inv_in[k4 + 2]), 0.0f);
+            }
+            else {
+              dlss_rgb.x = std::max(row_inv_out[k4 + 0], 0.0f);
+              dlss_rgb.y = std::max(row_inv_out[k4 + 1], 0.0f);
+              dlss_rgb.z = std::max(row_inv_out[k4 + 2], 0.0f);
+            }
+
+            finalize_pixel(orig, op[3], dlss_rgb, m, out_row + px4);
+          }
+        }
+
+        if (dst_f16 != nullptr) {
+          math::float_to_half_make_finite_array(
+              out_row, dst_f16 + row_px * 4, static_cast<size_t>(w) * 4);
+        }
+      }
+    });
+
+    if (use_gpu) {
+      if (dst_f16 != nullptr) {
+        GPU_texture_update(output_image.gpu_texture(), GPU_DATA_HALF_FLOAT, dst_f16);
+      }
+      else if (!use_fallback_upload) {
+        GPU_texture_update(output_image.gpu_texture(), GPU_DATA_FLOAT, dst_f32);
+      }
+      else {
+        Result gpu_output = fallback_cpu_output.upload_to_gpu(true);
+        output_image.share_data(gpu_output);
+        gpu_output.release();
+        fallback_cpu_output.release();
+      }
+    }
+    else {
+      fallback_cpu_output.release();
+    }
+
+    scratch_lock.unlock();
 
     const auto t_end = std::chrono::steady_clock::now();
     dlss5::StreamStats ok_stats;
@@ -833,6 +1188,20 @@ class DLSS5Operation : public NodeOperation {
     ok_stats.total_ms = ms_between(t_start, t_end);
     ok_stats.adapter_name = dlss_res.adapter_name;
     dlss5::record_stats(stream, ok_stats);
+
+    if (profile_logging_enabled()) {
+      std::printf(
+          "[DLSS5] stream=%d %dx%d gpu=%d prep=%.2f dlss=%.2f out=%.2f total=%.2f ms\n",
+          stream,
+          size.x,
+          size.y,
+          use_gpu ? 1 : 0,
+          ok_stats.prep_ms,
+          ok_stats.dlss_ms,
+          ok_stats.post_ms,
+          ok_stats.total_ms);
+      std::fflush(stdout);
+    }
   }
 
  private:

@@ -41,6 +41,9 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#ifdef _MSC_VER
+#  include <ppl.h>
+#endif
 #include <string>
 #include <thread>
 #include <vector>
@@ -363,27 +366,40 @@ void uav_barrier(Tex& t)
     g_cmd->ResourceBarrier(1, &b);
 }
 
+template <class Fn>
+void parallel_rows(int rows, int min_rows_for_mt, Fn&& fn)
+{
+    if (rows <= 0) return;
+    const int nt = (rows >= min_rows_for_mt) ? (int)std::clamp(std::thread::hardware_concurrency(), 1u, 8u) : 1;
+    if (nt <= 1) {
+        fn(0, rows);
+        return;
+    }
+    const int step = (rows + nt - 1) / nt;
+#ifdef _MSC_VER
+    Concurrency::parallel_for(0, nt, [&](int ti) {
+        const int y0 = ti * step, y1 = std::min(rows, y0 + step);
+        if (y0 < y1) fn(y0, y1);
+    });
+#else
+    std::vector<std::thread> ts;
+    ts.reserve(nt);
+    for (int ti = 0; ti < nt; ++ti) {
+        const int y0 = ti * step, y1 = std::min(rows, y0 + step);
+        if (y0 < y1) ts.emplace_back([&, y0, y1] { fn(y0, y1); });
+    }
+    for (auto& th : ts) th.join();
+#endif
+}
+
 template <class Fill>
 UINT64 stage(Targets& tgt, Tex& t, uint8_t* mapped, UINT64 offset, Fill fill)
 {
     const UINT pitch = pitch_of(tgt.w, t.bpp);
     offset = align_up(offset, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
-    {   // rows are independent: fill them on several threads
-        const int H = tgt.h;
-        const int nt = H >= 256 ? (int)std::clamp(std::thread::hardware_concurrency(), 1u, 8u) : 1;
-        if (nt == 1) {
-            for (int y = 0; y < H; ++y) fill(mapped + offset + (UINT64)y * pitch, y);
-        } else {
-            std::vector<std::thread> ts;
-            const int step = (H + nt - 1) / nt;
-            for (int ti = 0; ti < nt; ++ti) {
-                const int y0 = ti * step, y1 = std::min(H, y0 + step);
-                if (y0 < y1)
-                    ts.emplace_back([&, y0, y1] { for (int y = y0; y < y1; ++y) fill(mapped + offset + (UINT64)y * pitch, y); });
-            }
-            for (auto& th : ts) th.join();
-        }
-    }
+    parallel_rows(tgt.h, 256, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) fill(mapped + offset + (UINT64)y * pitch, y);
+    });
     barrier(t, D3D12_RESOURCE_STATE_COPY_DEST);
     D3D12_TEXTURE_COPY_LOCATION dst{}; dst.pResource = t.res;
     dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
@@ -732,8 +748,10 @@ DLSS5B_API int32_t dlss5b_process(const DLSS5B_Frame* f, const DLSS5B_Settings* 
     uint8_t* rb = nullptr;
     D3D12_RANGE full{0, (SIZE_T)tgt.readbackSize};
     if (FAILED(tgt.readback->Map(0, &full, reinterpret_cast<void**>(&rb)))) { fail("Map(readback) failed"); return 9; }
-    for (int y = 0; y < h; ++y)   // back to bottom-up; the caller restores alpha if it needs it
-        std::memcpy(out + (size_t)(h - 1 - y) * w * 4, rb + (size_t)y * pitch, (size_t)w * 4);
+    parallel_rows(h, 256, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y)   // back to bottom-up; the caller restores alpha if it needs it
+            std::memcpy(out + (size_t)(h - 1 - y) * w * 4, rb + (size_t)y * pitch, (size_t)w * 4);
+    });
     tgt.readback->Unmap(0, &none);
     return 0;
 }
@@ -826,27 +844,17 @@ DLSS5B_API void dlss5b_prepare(const uint8_t* src, int32_t sw, int32_t sh, const
             }
         }
     };
-    const int nt = (int)std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
-    auto parallel = [&](int rows, auto fn) {
-        std::vector<std::thread> ts;
-        const int step = (rows + nt - 1) / nt;
-        for (int i = 0; i < nt; ++i) {
-            const int y0 = i * step, y1 = std::min(rows, y0 + step);
-            if (y0 < y1) ts.emplace_back([=, &fn] { fn(y0, y1); });
-        }
-        for (auto& t : ts) t.join();
-    };
     if (overlay) {
         uint8_t* target = dst;
         if (!same) { tmp.resize((size_t)sw * sh * 4); target = tmp.data(); }
-        parallel(sh, [&](int y0, int y1) { uncomp_rows(target, y0, y1); });
+        parallel_rows(sh, 64, [&](int y0, int y1) { uncomp_rows(target, y0, y1); });
         clean = target;
         if (same) return;
     } else if (same) {
         std::memcpy(dst, src, (size_t)sw * sh * 4);
         return;
     }
-    parallel(dh, [&](int y0, int y1) { resample_rows(y0, y1); });
+    parallel_rows(dh, 64, [&](int y0, int y1) { resample_rows(y0, y1); });
 }
 
 // ---------------------------------------------------------------------------
@@ -903,12 +911,5 @@ DLSS5B_API void dlss5b_camera_motion(const float* depth_src, int32_t sw, int32_t
             }
         }
     };
-    const int nt = (int)std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
-    std::vector<std::thread> ts;
-    const int step = (h + nt - 1) / nt;
-    for (int t = 0; t < nt; ++t) {
-        const int y0 = t * step, y1 = std::min(h, y0 + step);
-        if (y0 < y1) ts.emplace_back([=, &rows] { rows(y0, y1); });
-    }
-    for (auto& t : ts) t.join();
+    parallel_rows(h, 64, [&](int y0, int y1) { rows(y0, y1); });
 }

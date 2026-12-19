@@ -8,8 +8,8 @@ A custom fork built from official **Blender 5.3.1** (upstream commit `6dba84d904
 
 ## Key Features
 
-- **Native C++ In-Memory Pipeline (Zero Temporary EXR Disk I/O)**
-  Runs directly in memory within Blender's Compositor (CPU / GPU) and **3D Viewport Compositor**, eliminating the need for traditional Python add-ons that hijack render output to read and write temporary multi-channel EXR files. Any downstream compositing nodes—such as `Glare` or color grading—can be chained normally after the `DLSS 5` node.
+- **Native C++ In-Memory Pipeline (Zero Temporary EXR Disk I/O + Multi-Threaded Strip Acceleration)**
+  Runs directly in memory within Blender's Compositor (CPU / GPU) and **3D Viewport Compositor**, eliminating the need for traditional Python add-ons that hijack render output to read and write temporary multi-channel EXR files. Uses L1/L2-cache-resident multi-threaded scanline-strip OCIO forward/inverse transforms, per-stream persistent 64-byte-aligned scratch pools, and native FP16/FP32 GPU texture transfers to minimize `prep` and `out` non-inference overhead. Any downstream compositing nodes—such as `Glare` or color grading—can be chained normally after the `DLSS 5` node.
 - **No Proprietary DLLs Bundled (Strict GPL-3.0 Compliance)**
   This repository and its build artifacts do **not** include `nvngx_dlssnr.dll`. The node UI itself remains clean with no path input fields; select the DLL once under **`Edit → Preferences → System → NVIDIA DLSS 5`** (or `File Paths → Render`) and it persists automatically across sessions. When unspecified or missing, both the node and the bottom-right overlay HUD clearly display **`No DLSS`**.
 - **Runtime Model Hot-Swapping (Live NGX Feature Rebuild)**
@@ -61,10 +61,10 @@ A custom fork built from official **Blender 5.3.1** (upstream commit `6dba84d904
 ## Architecture & Modified Files
 
 - [`intern/dlss5_bridge/`](intern/dlss5_bridge/)
-  - `include/dlss5_bridge.h` & `intern/dlss5_bridge.cpp`: Built separately as `blendlss5_nvngx.dll`, encapsulating D3D12 resource management and NGX `Feature 18` invocation with multi-stream isolation (separating viewport and final render streams) and live rebuild on `Preset` / `Style` changes.
+  - `include/dlss5_bridge.h` & `intern/dlss5_bridge.cpp`: Built separately as `blendlss5_nvngx.dll`, encapsulating D3D12 resource management, thread-pool parallel upload/readback staging, and NGX `Feature 18` invocation with multi-stream isolation (separating viewport and final render streams) and live rebuild on `Preset` / `Style` changes.
   - `include/dlss5_runtime.hh` & `intern/dlss5_runtime.cc`: Static library `bf_intern_dlss5_runtime`, handling thread-safe dynamic loading of the bridge DLL, normalization of the user-specified `nvngx_dlssnr.dll` path, and lock-contention-free real-time performance snapshot tracking.
 - [`source/blender/nodes/composite/nodes/node_composite_dlss5.cc`](source/blender/nodes/composite/nodes/node_composite_dlss5.cc)
-  Native `CompositorNodeDLSS5` node declaration, OCIO scene-linear/display space round-trip conversion, depth and motion vector conversion, HDR highlight/chroma preservation, and GPU/CPU Compositor output write-back.
+  Native `CompositorNodeDLSS5` node declaration, multi-threaded strip OCIO scene-linear/display space round-trip conversion (with fast-skip for masked/unchanged pixels), per-stream persistent scratch buffer reuse, native FP16/FP32 GPU texture transfers, fused depth and motion vector conversion, and HDR highlight/chroma preservation.
 - **DNA / RNA / Preferences / Menus & Overlay HUD**
   - [`source/blender/blenkernel/BKE_node_legacy_types.hh`](source/blender/blenkernel/BKE_node_legacy_types.hh), [`source/blender/makesdna/DNA_node_types.h`](source/blender/makesdna/DNA_node_types.h), [`source/blender/makesrna/intern/rna_nodetree.cc`](source/blender/makesrna/intern/rna_nodetree.cc), [`source/blender/makesrna/intern/rna_userdef.cc`](source/blender/makesrna/intern/rna_userdef.cc)
   - [`source/blender/makesdna/DNA_view3d_types.h`](source/blender/makesdna/DNA_view3d_types.h), [`source/blender/makesdna/DNA_space_enums.h`](source/blender/makesdna/DNA_space_enums.h), [`source/blender/makesrna/intern/rna_space.cc`](source/blender/makesrna/intern/rna_space.cc)

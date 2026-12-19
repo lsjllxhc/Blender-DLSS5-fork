@@ -8,8 +8,8 @@
 
 ## 核心特性
 
-- **原生 C++ 内存直通管线（零临时 EXR 落盘）**
-  直接运行在 Blender 合成器（CPU / GPU）与 **3D 视口实时合成器（Viewport Compositor）** 内存中，无需像传统 Python 插件那样劫持渲染输出读写临时多通道 EXR 文件。`DLSS 5` 节点之后可正常串联 `眩光 (Glare)`、调色等任意下游合成节点。
+- **原生 C++ 内存直通管线（零临时 EXR 落盘 + 多线程条带化加速）**
+  直接运行在 Blender 合成器（CPU / GPU）与 **3D 视口实时合成器（Viewport Compositor）** 内存中，无需像传统 Python 插件那样劫持渲染输出读写临时多通道 EXR 文件。内置 L1/L2 缓存驻留的多线程扫描行条带化 OCIO 正/逆色彩转换、按流持久化 64 字节对齐缓冲池与原生半精度（FP16）/全精度（FP32）显存直传，大幅压缩 `prep` 与 `out` 非推理开销；`DLSS 5` 节点之后可正常串联 `眩光 (Glare)`、调色等任意下游合成节点。
 - **不包含闭源 DLL，严格遵循 GPL-3.0 合规**
   本仓库与构建产物**不包含** `nvngx_dlssnr.dll`。节点自身界面保持纯净无路径框；在 **`编辑 → 偏好设置 → 系统 → NVIDIA DLSS 5`**（或 `文件路径 → 渲染`）中选择一次 `nvngx_dlssnr.dll` 即可跨会话、跨工程自动持久记忆。未指定或找不到 DLL 时，节点与视图右下角叠层均会明确提示 **`无 DLSS`**。
 - **运行时模型热切换（NGX Feature 实时重建）**
@@ -63,10 +63,10 @@
 ## 架构与核心源码变更
 
 - [`intern/dlss5_bridge/`](intern/dlss5_bridge/)
-  - `include/dlss5_bridge.h` & `intern/dlss5_bridge.cpp`：独立编译为 `blendlss5_nvngx.dll`，封装 D3D12 按流独立纹理缓冲管理与 NGX `Feature 18` 调用，支持多流隔离及 `Preset` / `Style` 热重建。
+  - `include/dlss5_bridge.h` & `intern/dlss5_bridge.cpp`：独立编译为 `blendlss5_nvngx.dll`，封装 D3D12 按流独立纹理缓冲管理、基于 Windows 并发运行时线程池的并行上传/回读分块拷贝与 NGX `Feature 18` 调用，支持多流隔离及 `Preset` / `Style` 热重建。
   - `include/dlss5_runtime.hh` & `intern/dlss5_runtime.cc`：静态库 `bf_intern_dlss5_runtime`，负责线程安全动态加载桥接 DLL、规范化并持久化保存用户 `nvngx_dlssnr.dll` 路径，以及无锁争用的实时性能统计快照。
 - [`source/blender/nodes/composite/nodes/node_composite_dlss5.cc`](source/blender/nodes/composite/nodes/node_composite_dlss5.cc)
-  原生 `CompositorNodeDLSS5` 节点声明、正式渲染期间视口流自动避让、OCIO 线性/显示空间往返转换、深度与运动矢量转换、HDR 高光/色度保护及 GPU/CPU 合成器输出回写。
+  原生 `CompositorNodeDLSS5` 节点声明、正式渲染期间视口流自动避让、多线程条带化 OCIO 线性/显示空间往返转换（含遮罩/未变化像素逆变换快速跳过）、按流持久化缓冲池复用、原生 FP16/FP32 GPU 纹理直读直写、深度与运动矢量融合转换及 HDR 高光/色度保护。
 - **DNA / RNA / 偏好设置 / 菜单与视图叠层（Overlay HUD）**
   - [`source/blender/blenkernel/BKE_node_legacy_types.hh`](source/blender/blenkernel/BKE_node_legacy_types.hh)、[`source/blender/makesdna/DNA_node_types.h`](source/blender/makesdna/DNA_node_types.h)、[`source/blender/makesrna/intern/rna_nodetree.cc`](source/blender/makesrna/intern/rna_nodetree.cc)、[`source/blender/makesrna/intern/rna_userdef.cc`](source/blender/makesrna/intern/rna_userdef.cc)
   - [`source/blender/makesdna/DNA_view3d_types.h`](source/blender/makesdna/DNA_view3d_types.h)、[`source/blender/makesdna/DNA_space_enums.h`](source/blender/makesdna/DNA_space_enums.h)、[`source/blender/makesrna/intern/rna_space.cc`](source/blender/makesrna/intern/rna_space.cc)
