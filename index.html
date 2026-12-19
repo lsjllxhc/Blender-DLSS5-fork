@@ -181,6 +181,75 @@
       gap: 8px;
     }
 
+    /* Animated Material Design 3 Node Graph inside right card */
+    .node-stage {
+      padding: 12px 16px;
+      background-color: rgb(var(--mdui-color-surface-container-low));
+    }
+
+    .node-graph-svg {
+      width: 100%;
+      height: auto;
+      display: block;
+      user-select: none;
+    }
+
+    .wire-base {
+      fill: none;
+      stroke-linecap: round;
+      opacity: 0.35;
+    }
+
+    .wire-flow {
+      fill: none;
+      stroke-linecap: round;
+      stroke-dasharray: 8 10;
+      animation: wire-dash 1.35s linear infinite;
+    }
+
+    .wire-flow-slow {
+      animation-duration: 1.75s;
+    }
+
+    .wire-flow-out {
+      stroke-dasharray: 10 8;
+      animation: wire-dash 1.15s linear infinite;
+    }
+
+    .node-graph-svg:hover .wire-flow {
+      animation-duration: 0.75s;
+    }
+
+    .dlss-ring {
+      animation: dlss-pulse 2.6s ease-in-out infinite;
+    }
+
+    @keyframes wire-dash {
+      from {
+        stroke-dashoffset: 36;
+      }
+      to {
+        stroke-dashoffset: 0;
+      }
+    }
+
+    @keyframes dlss-pulse {
+      0%, 100% {
+        stroke-opacity: 0.45;
+      }
+      50% {
+        stroke-opacity: 1;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .wire-flow,
+      .wire-flow-out,
+      .dlss-ring {
+        animation: none;
+      }
+    }
+
     @media (max-width: 840px) {
       .hero-grid {
         grid-template-columns: 1fr;
@@ -282,26 +351,186 @@
 
             <mdui-divider></mdui-divider>
 
-            <mdui-list>
-              <mdui-list-item
-                nonclickable
-                icon="layers"
-                headline="原生内存直通管线"
-                description="支持 3D 视口实时合成与下游眩光 (Glare) 串联，零临时文件落盘"
-              ></mdui-list-item>
-              <mdui-list-item
-                nonclickable
-                icon="speed"
-                headline="多线程条带化 OCIO 加速"
-                description="L1/L2 缓存驻留并行色彩转换、持久化缓冲池与原生 FP16/FP32 显存直传"
-              ></mdui-list-item>
-              <mdui-list-item
-                nonclickable
-                icon="tune"
-                headline="全套模型参数与实时 HUD"
-                description="支持 Preset / Style 热切换、1~16 层迭代、HDR 保护与右下角性能叠层"
-              ></mdui-list-item>
-            </mdui-list>
+            <div class="node-stage" aria-label="DLSS 5 合成器节点连接示意图">
+              <svg class="node-graph-svg" viewBox="0 0 540 338" role="img">
+                <defs>
+                  <pattern id="md3-dot-grid" width="18" height="18" patternUnits="userSpaceOnUse">
+                    <circle cx="2" cy="2" r="1.15" fill="rgb(var(--mdui-color-outline-variant))" fill-opacity="0.55" />
+                  </pattern>
+                  <filter id="pulse-glow" x="-60%" y="-60%" width="220%" height="220%">
+                    <feGaussianBlur stdDeviation="2.4" result="blur" />
+                    <feMerge>
+                      <feMergeNode in="blur" />
+                      <feMergeNode in="SourceGraphic" />
+                    </feMerge>
+                  </filter>
+                  <!-- Clip paths for rounded node headers -->
+                  <clipPath id="clip-node-left">
+                    <rect x="16" y="64" width="114" height="130" rx="12" />
+                  </clipPath>
+                  <clipPath id="clip-node-center">
+                    <rect x="186" y="18" width="196" height="302" rx="14" />
+                  </clipPath>
+                  <clipPath id="clip-node-right">
+                    <rect x="434" y="92" width="90" height="86" rx="12" />
+                  </clipPath>
+                </defs>
+
+                <!-- Subtle MD3 dot grid backdrop -->
+                <rect x="0" y="0" width="540" height="338" rx="14" fill="url(#md3-dot-grid)" />
+
+                <!-- Bezier Wire Base + Animated Flow Overlay -->
+                <!-- 1. Image (Yellow) -->
+                <path id="wire-img" d="M 130 114 C 158 114, 158 72, 186 72" class="wire-base" stroke="#d4c030" stroke-width="2.6" />
+                <path d="M 130 114 C 158 114, 158 72, 186 72" class="wire-flow" stroke="#e3d24b" stroke-width="2.6" />
+
+                <!-- 2. Depth (Neutral Gray) -->
+                <path id="wire-depth" d="M 130 144 C 158 144, 158 98, 186 98" class="wire-base" stroke="rgb(var(--mdui-color-outline))" stroke-width="2.2" />
+                <path d="M 130 144 C 158 144, 158 98, 186 98" class="wire-flow wire-flow-slow" stroke="rgb(var(--mdui-color-on-surface-variant))" stroke-width="2.2" />
+
+                <!-- 3. Motion / Vector (Periwinkle) -->
+                <path id="wire-motion" d="M 130 174 C 158 174, 158 124, 186 124" class="wire-base" stroke="#757ce8" stroke-width="2.2" />
+                <path d="M 130 174 C 158 174, 158 124, 186 124" class="wire-flow wire-flow-slow" stroke="#9aa0ff" stroke-width="2.2" />
+
+                <!-- 4. Output Image (Yellow -> Group Output) -->
+                <path id="wire-out" d="M 382 72 C 408 72, 408 148, 434 148" class="wire-base" stroke="#d4c030" stroke-width="2.8" />
+                <path d="M 382 72 C 408 72, 408 148, 434 148" class="wire-flow wire-flow-out" stroke="#f0df59" stroke-width="2.8" />
+
+                <!-- Travelling Light Packets along Bezier Wires -->
+                <circle r="3.4" fill="#f7e96d" filter="url(#pulse-glow)">
+                  <animateMotion dur="1.8s" repeatCount="indefinite">
+                    <mpath href="#wire-img" />
+                  </animateMotion>
+                </circle>
+                <circle r="2.8" fill="rgb(var(--mdui-color-on-surface-variant))" filter="url(#pulse-glow)">
+                  <animateMotion dur="2.2s" begin="0.4s" repeatCount="indefinite">
+                    <mpath href="#wire-depth" />
+                  </animateMotion>
+                </circle>
+                <circle r="2.8" fill="#a7adff" filter="url(#pulse-glow)">
+                  <animateMotion dur="2.0s" begin="0.8s" repeatCount="indefinite">
+                    <mpath href="#wire-motion" />
+                  </animateMotion>
+                </circle>
+                <circle r="3.8" fill="#f7e96d" filter="url(#pulse-glow)">
+                  <animateMotion dur="1.5s" begin="0.3s" repeatCount="indefinite">
+                    <mpath href="#wire-out" />
+                  </animateMotion>
+                </circle>
+
+                <!-- Left Node: Render Layers -->
+                <g>
+                  <rect x="16" y="64" width="114" height="130" rx="12"
+                        fill="rgb(var(--mdui-color-surface-container-highest))"
+                        stroke="rgb(var(--mdui-color-outline-variant))" stroke-width="1.2" />
+                  <rect x="16" y="64" width="114" height="30"
+                        fill="rgb(var(--mdui-color-tertiary-container))" clip-path="url(#clip-node-left)" />
+                  <text x="28" y="83" font-size="11.5" font-weight="600"
+                        fill="rgb(var(--mdui-color-on-tertiary-container))">渲染层</text>
+
+                  <text x="116" y="118" text-anchor="end" font-size="11"
+                        fill="rgb(var(--mdui-color-on-surface))">图像</text>
+                  <text x="116" y="148" text-anchor="end" font-size="11"
+                        fill="rgb(var(--mdui-color-on-surface-variant))">深度</text>
+                  <text x="116" y="178" text-anchor="end" font-size="11"
+                        fill="rgb(var(--mdui-color-on-surface-variant))">矢量</text>
+
+                  <circle cx="130" cy="114" r="4.5" fill="#e3d24b" stroke="rgb(var(--mdui-color-surface))" stroke-width="1.5" />
+                  <circle cx="130" cy="144" r="4.5" fill="#9aa0a6" stroke="rgb(var(--mdui-color-surface))" stroke-width="1.5" />
+                  <circle cx="130" cy="174" r="4.5" fill="#757ce8" stroke="rgb(var(--mdui-color-surface))" stroke-width="1.5" />
+                </g>
+
+                <!-- Center Node: Native DLSS 5 -->
+                <g>
+                  <rect x="186" y="18" width="196" height="302" rx="14"
+                        fill="rgb(var(--mdui-color-surface-container-highest))"
+                        stroke="rgb(var(--mdui-color-primary))" stroke-width="1.6" class="dlss-ring" />
+                  <rect x="186" y="18" width="196" height="34"
+                        fill="rgb(var(--mdui-color-primary-container))" clip-path="url(#clip-node-center)" />
+                  <text x="200" y="39" font-size="12.5" font-weight="700"
+                        fill="rgb(var(--mdui-color-on-primary-container))">⌄ DLSS 5</text>
+                  <rect x="338" y="25" width="32" height="18" rx="9"
+                        fill="rgb(var(--mdui-color-primary))" />
+                  <text x="354" y="37.5" text-anchor="middle" font-size="9.5" font-weight="700"
+                        fill="rgb(var(--mdui-color-on-primary))">NR</text>
+
+                  <!-- Top Socket Labels -->
+                  <text x="199" y="76" font-size="11" fill="rgb(var(--mdui-color-on-surface))">图像</text>
+                  <text x="369" y="76" text-anchor="end" font-size="11" fill="rgb(var(--mdui-color-on-surface))">图像</text>
+                  <text x="199" y="102" font-size="11" fill="rgb(var(--mdui-color-on-surface-variant))">深度</text>
+                  <text x="199" y="128" font-size="11" fill="rgb(var(--mdui-color-on-surface-variant))">运动</text>
+
+                  <!-- Mask Slider Bar (1.000) -->
+                  <rect x="198" y="140" width="172" height="20" rx="6"
+                        fill="rgb(var(--mdui-color-surface-container))" />
+                  <rect x="198" y="140" width="172" height="20" rx="6"
+                        fill="rgb(var(--mdui-color-primary))" fill-opacity="0.32" />
+                  <text x="206" y="154" font-size="10.5" font-weight="500"
+                        fill="rgb(var(--mdui-color-on-surface))">遮罩</text>
+                  <text x="362" y="154" text-anchor="end" font-size="10.5"
+                        fill="rgb(var(--mdui-color-on-surface))">1.000</text>
+
+                  <!-- Preset Dropdown (自动) -->
+                  <rect x="198" y="166" width="172" height="20" rx="6"
+                        fill="rgb(var(--mdui-color-surface-container))"
+                        stroke="rgb(var(--mdui-color-outline-variant))" stroke-width="0.9" />
+                  <text x="206" y="180" font-size="10.5" fill="rgb(var(--mdui-color-on-surface))">自动 (FP8)</text>
+                  <text x="362" y="180" text-anchor="end" font-size="10" fill="rgb(var(--mdui-color-on-surface-variant))">▾</text>
+
+                  <!-- Style Dropdown (Cinematic) -->
+                  <rect x="198" y="192" width="172" height="20" rx="6"
+                        fill="rgb(var(--mdui-color-surface-container))"
+                        stroke="rgb(var(--mdui-color-outline-variant))" stroke-width="0.9" />
+                  <text x="206" y="206" font-size="10.5" fill="rgb(var(--mdui-color-on-surface))">Cinematic</text>
+                  <text x="362" y="206" text-anchor="end" font-size="10" fill="rgb(var(--mdui-color-on-surface-variant))">▾</text>
+
+                  <!-- Intensity Slider (1.000 / 2.0) -->
+                  <rect x="198" y="218" width="172" height="20" rx="6"
+                        fill="rgb(var(--mdui-color-surface-container))" />
+                  <rect x="198" y="218" width="86" height="20" rx="6"
+                        fill="rgb(var(--mdui-color-primary))" fill-opacity="0.32" />
+                  <text x="206" y="232" font-size="10.5" fill="rgb(var(--mdui-color-on-surface))">强度</text>
+                  <text x="362" y="232" text-anchor="end" font-size="10.5" fill="rgb(var(--mdui-color-on-surface))">1.000</text>
+
+                  <!-- Local Tone Slider (1.500 / 2.0) -->
+                  <rect x="198" y="244" width="172" height="20" rx="6"
+                        fill="rgb(var(--mdui-color-surface-container))" />
+                  <rect x="198" y="244" width="129" height="20" rx="6"
+                        fill="rgb(var(--mdui-color-primary))" fill-opacity="0.32" />
+                  <text x="206" y="258" font-size="10.5" fill="rgb(var(--mdui-color-on-surface))">Local Tone</text>
+                  <text x="362" y="258" text-anchor="end" font-size="10.5" fill="rgb(var(--mdui-color-on-surface))">1.500</text>
+
+                  <!-- Bottom Check Pill (Preserve HDR & Auto Mask) -->
+                  <rect x="198" y="274" width="172" height="24" rx="12"
+                        fill="rgb(var(--mdui-color-secondary-container))" />
+                  <text x="284" y="289.5" text-anchor="middle" font-size="10" font-weight="600"
+                        fill="rgb(var(--mdui-color-on-secondary-container))">✓ Preserve HDR  ·  ✓ Auto Mask</text>
+
+                  <!-- Sockets on DLSS 5 Edges -->
+                  <circle cx="186" cy="72" r="4.5" fill="#e3d24b" stroke="rgb(var(--mdui-color-surface))" stroke-width="1.5" />
+                  <circle cx="186" cy="98" r="4.5" fill="#9aa0a6" stroke="rgb(var(--mdui-color-surface))" stroke-width="1.5" />
+                  <circle cx="186" cy="124" r="4.5" fill="#757ce8" stroke="rgb(var(--mdui-color-surface))" stroke-width="1.5" />
+                  <circle cx="186" cy="150" r="3.5" fill="#9aa0a6" stroke="rgb(var(--mdui-color-surface))" stroke-width="1.2" />
+                  <circle cx="382" cy="72" r="4.5" fill="#e3d24b" stroke="rgb(var(--mdui-color-surface))" stroke-width="1.5" />
+                </g>
+
+                <!-- Right Node: Group Output -->
+                <g>
+                  <rect x="434" y="92" width="90" height="86" rx="12"
+                        fill="rgb(var(--mdui-color-surface-container-highest))"
+                        stroke="rgb(var(--mdui-color-outline-variant))" stroke-width="1.2" />
+                  <rect x="434" y="92" width="90" height="30"
+                        fill="rgb(var(--mdui-color-secondary-container))" clip-path="url(#clip-node-right)" />
+                  <text x="446" y="111" font-size="11.5" font-weight="600"
+                        fill="rgb(var(--mdui-color-on-secondary-container))">组输出</text>
+
+                  <text x="448" y="152" font-size="11"
+                        fill="rgb(var(--mdui-color-on-surface))">图像</text>
+
+                  <circle cx="434" cy="148" r="4.5" fill="#e3d24b" stroke="rgb(var(--mdui-color-surface))" stroke-width="1.5" />
+                </g>
+              </svg>
+            </div>
 
             <mdui-divider></mdui-divider>
 
