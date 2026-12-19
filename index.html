@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" class="mdui-theme-dark">
+<html lang="zh-CN" class="mdui-theme-auto">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -9,549 +9,316 @@
   <link rel="stylesheet" href="./lib/material-icons/material-icons.css">
   <script src="./lib/mdui/mdui.global.js"></script>
   <style>
-    :root {
-      color-scheme: dark;
-    }
-
-    * {
-      box-sizing: border-box;
-    }
-
     html, body {
       margin: 0;
       padding: 0;
-      min-height: 100vh;
-      background-color: #171d25;
-      color: #dcdedf;
-      font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
-      overflow-x: hidden;
-    }
-
-    /* Top App Bar: clean single bar with only the Blender icon */
-    mdui-top-app-bar.top-bar {
-      background-color: #171a21;
-      border-bottom: 1px solid rgba(255, 255, 255, 0.05);
-      padding: 0 24px;
-    }
-
-    .appbar-icon-wrap {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
       height: 100%;
-      padding: 0 4px;
+      font-family: Roboto, "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
     }
 
-    .appbar-icon-wrap img {
-      width: 30px;
-      height: 30px;
-      display: block;
-      user-select: none;
+    mdui-layout {
+      min-height: 100vh;
     }
 
-    /* Steam /about/ inspired Hero Download Section */
-    .about-hero {
-      position: relative;
-      min-height: calc(100vh - 64px);
+    mdui-layout-main {
       display: flex;
       align-items: center;
       justify-content: center;
-      padding: 48px 28px 64px;
-      background:
-        radial-gradient(ellipse 56% 54% at 70% 48%, rgba(26, 159, 255, 0.14) 0%, rgba(118, 185, 0, 0.06) 42%, rgba(23, 29, 37, 0) 75%),
-        linear-gradient(180deg, #171d25 0%, #1b2430 55%, #171d25 100%);
+      padding: 32px 24px 48px;
     }
 
-    .about-inner {
+    .appbar-blender-icon {
+      width: 26px;
+      height: 26px;
+      display: block;
+    }
+
+    .hero-grid {
       width: 100%;
-      max-width: 1120px;
+      max-width: 1080px;
       display: grid;
-      grid-template-columns: minmax(320px, 460px) minmax(360px, 1fr);
-      gap: 56px;
+      grid-template-columns: minmax(300px, 1.05fr) minmax(300px, 0.95fr);
+      gap: 40px;
       align-items: center;
     }
 
-    /* Left Column: Greeting, Stats & Install CTA */
-    .about-greeting {
+    .hero-left {
       display: flex;
       flex-direction: column;
       align-items: flex-start;
+      gap: 20px;
     }
 
-    .brand-title {
+    .title-row {
       display: flex;
       align-items: center;
-      gap: 14px;
-      margin-bottom: 18px;
-    }
-
-    .brand-title img {
-      width: 48px;
-      height: 48px;
-      filter: drop-shadow(0 4px 14px rgba(232, 125, 13, 0.28));
-    }
-
-    .brand-wordmark {
-      font-size: 36px;
-      font-weight: 800;
-      letter-spacing: 0.03em;
-      color: #ffffff;
-      line-height: 1;
-    }
-
-    .dlss-tag {
-      font-size: 13px;
-      font-weight: 700;
-      letter-spacing: 0.08em;
-      padding: 5px 10px;
-      border-radius: 4px;
-      background: rgba(118, 185, 0, 0.16);
-      color: #8ee000;
-      border: 1px solid rgba(118, 185, 0, 0.4);
-    }
-
-    .about-subtitle {
-      margin: 0 0 26px;
-      font-size: 18px;
-      line-height: 1.6;
-      color: #c6d4df;
-      font-weight: 400;
-    }
-
-    /* Steam-style dual dot status indicators */
-    .about-stats {
-      display: flex;
-      gap: 36px;
-      margin-bottom: 30px;
+      gap: 16px;
       flex-wrap: wrap;
     }
 
-    .stat-block {
+    .title-logo {
+      width: 52px;
+      height: 52px;
+      display: block;
+    }
+
+    .hero-headline {
+      margin: 0;
+      font-size: var(--mdui-typescale-display-small-size);
+      line-height: var(--mdui-typescale-display-small-line-height);
+      font-weight: 600;
+      letter-spacing: var(--mdui-typescale-display-small-tracking);
+      color: rgb(var(--mdui-color-on-surface));
+    }
+
+    .hero-desc {
+      margin: 0;
+      font-size: var(--mdui-typescale-body-large-size);
+      line-height: 1.65;
+      letter-spacing: var(--mdui-typescale-body-large-tracking);
+      color: rgb(var(--mdui-color-on-surface-variant));
+    }
+
+    .stats-row {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(140px, 1fr));
+      gap: 12px;
+      width: 100%;
+      max-width: 420px;
+    }
+
+    .stat-card {
+      padding: 14px 18px;
       display: flex;
       flex-direction: column;
       gap: 4px;
     }
 
-    .stat-label {
-      display: inline-flex;
-      align-items: center;
-      gap: 7px;
-      font-size: 12px;
+    .stat-caption {
+      font-size: var(--mdui-typescale-label-medium-size);
+      line-height: var(--mdui-typescale-label-medium-line-height);
+      font-weight: var(--mdui-typescale-label-medium-weight);
+      letter-spacing: var(--mdui-typescale-label-medium-tracking);
+      color: rgb(var(--mdui-color-on-surface-variant));
+    }
+
+    .stat-number {
+      font-size: var(--mdui-typescale-title-large-size);
+      line-height: var(--mdui-typescale-title-large-line-height);
       font-weight: 600;
-      letter-spacing: 0.08em;
-      text-transform: uppercase;
-      color: #96a6b7;
+      color: rgb(var(--mdui-color-primary));
     }
 
-    .dot {
-      width: 9px;
-      height: 9px;
-      border-radius: 50%;
-      display: inline-block;
+    .cta-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+      padding-top: 4px;
     }
 
-    .dot-blue {
-      background-color: #1a9fff;
-      box-shadow: 0 0 8px rgba(26, 159, 255, 0.75);
+    .cta-primary {
+      height: 48px;
+      font-size: var(--mdui-typescale-label-large-size);
     }
 
-    .dot-green {
-      background-color: #76b900;
-      box-shadow: 0 0 8px rgba(118, 185, 0, 0.75);
+    .cta-secondary {
+      height: 48px;
     }
 
-    .stat-value {
-      font-size: 22px;
-      font-weight: 700;
-      color: #ffffff;
-      letter-spacing: 0.01em;
+    .sub-links {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
     }
 
-    /* Steam-inspired Install Button built on MDUI 2 */
-    .install-wrap {
+    .footnote {
+      margin: 0;
+      font-size: var(--mdui-typescale-body-small-size);
+      line-height: 1.5;
+      letter-spacing: var(--mdui-typescale-body-small-tracking);
+      color: rgb(var(--mdui-color-on-surface-variant));
+    }
+
+    /* Pure MDUI 2 Right-Side Showcase Card */
+    .showcase-card {
+      width: 100%;
+      padding: 20px 0 16px;
+    }
+
+    .showcase-header {
+      padding: 0 24px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .showcase-title-group {
       display: flex;
       flex-direction: column;
-      align-items: flex-start;
-      width: 100%;
+      gap: 2px;
     }
 
-    mdui-button.steam-install-btn {
-      --mdui-comp-button-container-height: 54px;
-      --mdui-shape-corner-full: 4px;
-      height: 54px;
-      font-size: 16px;
-      font-weight: 700;
-      letter-spacing: 0.04em;
-      padding: 0 8px;
-      background: linear-gradient(90deg, #06bfff 0%, #2d73ff 100%);
-      color: #ffffff;
-      border-radius: 4px;
-      box-shadow: 0 8px 24px rgba(26, 159, 255, 0.26);
-      transition: filter 0.18s ease, transform 0.18s ease, box-shadow 0.18s ease;
+    .showcase-title {
+      font-size: var(--mdui-typescale-title-medium-size);
+      line-height: var(--mdui-typescale-title-medium-line-height);
+      font-weight: var(--mdui-typescale-title-medium-weight);
+      color: rgb(var(--mdui-color-on-surface));
     }
 
-    mdui-button.steam-install-btn::part(button) {
-      background: transparent;
-      color: #ffffff;
-      padding: 0 26px;
-      font-weight: 700;
-      letter-spacing: 0.04em;
+    .showcase-sub {
+      font-size: var(--mdui-typescale-body-small-size);
+      color: rgb(var(--mdui-color-on-surface-variant));
     }
 
-    mdui-button.steam-install-btn:hover {
-      filter: brightness(1.1);
-      transform: translateY(-1px);
-      box-shadow: 0 12px 28px rgba(26, 159, 255, 0.38);
-    }
-
-    .also-available {
-      margin-top: 14px;
-      font-size: 13px;
-      color: #8f98a0;
+    .showcase-chips {
+      padding: 12px 24px 4px;
       display: flex;
-      align-items: center;
       flex-wrap: wrap;
       gap: 8px;
-      line-height: 1.6;
     }
 
-    .also-available a {
-      color: #ebebeb;
-      text-decoration: none;
-      border-bottom: 1px solid rgba(255, 255, 255, 0.24);
-      transition: color 0.15s ease, border-color 0.15s ease;
-    }
-
-    .also-available a:hover {
-      color: #66c0f4;
-      border-bottom-color: #66c0f4;
-    }
-
-    .sys-note {
-      margin-top: 8px;
-      font-size: 12px;
-      color: #6d7882;
-    }
-
-    /* Right Column: Floating Blender Compositor Window Preview */
-    .about-showcase {
-      position: relative;
-      display: flex;
-      justify-content: center;
-    }
-
-    .blender-window {
-      width: 100%;
-      max-width: 600px;
-      background: #1d1d1d;
-      border-radius: 10px;
-      border: 1px solid rgba(255, 255, 255, 0.11);
-      box-shadow:
-        0 28px 64px rgba(0, 0, 0, 0.65),
-        0 0 0 1px rgba(0, 0, 0, 0.4);
-      overflow: hidden;
-      user-select: none;
-    }
-
-    .win-titlebar {
-      height: 34px;
-      background: #151515;
-      border-bottom: 1px solid #2b2b2b;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 0 14px;
-      font-size: 12px;
-      color: #9e9e9e;
-    }
-
-    .win-title-left {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-
-    .win-title-left img {
-      width: 15px;
-      height: 15px;
-    }
-
-    .win-dots {
-      display: flex;
-      gap: 6px;
-    }
-
-    .win-dots span {
-      width: 9px;
-      height: 9px;
-      border-radius: 50%;
-      background: #353535;
-    }
-
-    .node-canvas {
-      position: relative;
-      height: 310px;
-      background-color: #1a1a1a;
-      background-image: radial-gradient(#2d2d2d 1px, transparent 1px);
-      background-size: 18px 18px;
-      padding: 24px;
-      overflow: hidden;
-    }
-
-    /* Node SVG Wires */
-    .wires-svg {
-      position: absolute;
-      inset: 0;
-      width: 100%;
-      height: 100%;
-      pointer-events: none;
-    }
-
-    .b-node {
-      position: absolute;
-      background: #282828;
-      border: 1px solid #111111;
-      border-radius: 6px;
-      box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45);
-      font-size: 11.5px;
-      color: #dddddd;
-    }
-
-    .b-node-active {
-      border-color: #e87d0d;
-      box-shadow: 0 10px 26px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(232, 125, 13, 0.45);
-    }
-
-    .b-node-header {
-      padding: 5px 10px;
-      font-weight: 600;
-      border-radius: 5px 5px 0 0;
-      font-size: 11.5px;
-      color: #f3f3f3;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-    }
-
-    .hdr-input { background: #6b3038; }
-    .hdr-filter { background: #4b3869; }
-    .hdr-output { background: #30564f; }
-
-    .b-node-body {
-      padding: 8px 10px;
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-    }
-
-    .socket-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      font-size: 11px;
-      color: #c5c5c5;
-    }
-
-    .sock {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      border: 1px solid #111;
-      display: inline-block;
-    }
-
-    .sock-color { background: #c7c729; }
-    .sock-float { background: #a1a1a1; }
-    .sock-vec { background: #6363c7; }
-
-    .prop-pill {
-      background: #1e1e1e;
-      border: 1px solid #3a3a3a;
-      border-radius: 3px;
-      padding: 3px 7px;
-      font-size: 10.5px;
-      color: #d8d8d8;
-      display: flex;
-      justify-content: space-between;
-    }
-
-    .prop-pill span:last-child {
-      color: #8ee000;
-      font-weight: 600;
-    }
-
-    /* Native Bottom-Right DLSS 5 HUD Overlay */
-    .dlss-hud {
-      position: absolute;
-      right: 14px;
-      bottom: 12px;
-      background: rgba(15, 18, 22, 0.86);
-      border: 1px solid rgba(118, 185, 0, 0.35);
-      border-radius: 5px;
-      padding: 6px 10px;
-      font-family: Consolas, "JetBrains Mono", monospace;
-      font-size: 10.5px;
-      line-height: 1.45;
-      color: #d7e3ec;
-      backdrop-filter: blur(4px);
-    }
-
-    .dlss-hud .hud-accent {
-      color: #8ee000;
-      font-weight: 700;
-    }
-
-    @media (max-width: 900px) {
-      .about-inner {
+    @media (max-width: 840px) {
+      .hero-grid {
         grid-template-columns: 1fr;
-        gap: 40px;
+        gap: 28px;
       }
 
-      .about-hero {
-        padding: 36px 20px 52px;
-      }
-
-      .node-canvas {
-        height: 290px;
+      .stats-row {
+        max-width: 100%;
       }
     }
   </style>
 </head>
 <body>
-  <!-- Top App Bar: strictly single bar + Blender icon -->
-  <mdui-top-app-bar class="top-bar">
-    <a class="appbar-icon-wrap" href="./" aria-label="Blender DLSS 5">
-      <img src="./assets/blender.svg" alt="Blender">
-    </a>
-  </mdui-top-app-bar>
+  <mdui-layout>
+    <!-- Top App Bar: pure MDUI top-app-bar with only the Blender icon -->
+    <mdui-top-app-bar scroll-behavior="elevate">
+      <mdui-button-icon href="./" aria-label="Blender DLSS 5">
+        <img class="appbar-blender-icon" src="./assets/blender.svg" alt="Blender">
+      </mdui-button-icon>
+    </mdui-top-app-bar>
 
-  <!-- Steam /about/ First Section: Download Hero -->
-  <main class="about-hero">
-    <div class="about-inner">
-      <section class="about-greeting">
-        <div class="brand-title">
-          <img src="./assets/blender.svg" alt="Blender Logo">
-          <span class="brand-wordmark">blender</span>
-          <span class="dlss-tag">DLSS 5</span>
-        </div>
-
-        <p class="about-subtitle">
-          基于官方 Blender 5.3.1 打造的原生 C++ NVIDIA DLSS 5 神经渲染定制版。实时视口与合成器内存直通，零临时文件落盘。
-        </p>
-
-        <div class="about-stats">
-          <div class="stat-block">
-            <span class="stat-label"><i class="dot dot-green"></i>最新发行版本</span>
-            <span class="stat-value" id="latest-tag">v5.3.1-r3</span>
+    <!-- Single-Screen Hero Download Section (pure MDUI 2 / Material Design 3) -->
+    <mdui-layout-main>
+      <div class="hero-grid">
+        <section class="hero-left">
+          <div class="title-row">
+            <img class="title-logo" src="./assets/blender.svg" alt="Blender">
+            <h1 class="hero-headline">Blender DLSS 5</h1>
           </div>
-          <div class="stat-block">
-            <span class="stat-label"><i class="dot dot-blue"></i>上游引擎基线</span>
-            <span class="stat-value">Blender 5.3.1</span>
+
+          <p class="hero-desc">
+            基于官方 Blender 5.3.1 构建的原生 C++ NVIDIA DLSS 5 神经渲染定制版。支持 3D 视口实时合成器与 CPU / GPU 合成器内存直通，零临时 EXR 落盘。
+          </p>
+
+          <div class="stats-row">
+            <mdui-card variant="filled" class="stat-card">
+              <span class="stat-caption">最新发行版本</span>
+              <span class="stat-number" id="latest-tag">v5.3.1-r3</span>
+            </mdui-card>
+            <mdui-card variant="filled" class="stat-card">
+              <span class="stat-caption">上游引擎基线</span>
+              <span class="stat-number">Blender 5.3.1</span>
+            </mdui-card>
           </div>
-        </div>
 
-        <div class="install-wrap">
-          <mdui-button
-            id="btn-setup"
-            class="steam-install-btn"
-            icon="download"
-            href="https://github.com/lsjllxhc/Blender-DLSS5-fork/releases/download/v5.3.1-r3/Blender-5.3.1-DLSS5-r3-Setup.exe"
-          >
-            安装 BLENDER DLSS 5
-          </mdui-button>
+          <div class="cta-actions">
+            <mdui-button
+              id="btn-setup"
+              class="cta-primary"
+              variant="filled"
+              icon="download"
+              href="https://github.com/lsjllxhc/Blender-DLSS5-fork/releases/download/v5.3.1-r3/Blender-5.3.1-DLSS5-r3-Setup.exe"
+            >
+              安装 Blender DLSS 5 (Setup.exe)
+            </mdui-button>
 
-          <div class="also-available">
-            <span>亦提供：</span>
-            <a
+            <mdui-button
               id="link-zip"
+              class="cta-secondary"
+              variant="tonal"
+              icon="archive"
               href="https://github.com/lsjllxhc/Blender-DLSS5-fork/releases/download/v5.3.1-r3/Blender-5.3.1-DLSS5-r3-windows-x64.zip"
-            >绿色便携包 (.zip)</a>
-            <span>·</span>
-            <a href="https://github.com/lsjllxhc/Blender-DLSS5-fork" target="_blank" rel="noopener">GitHub 仓库</a>
-            <span>·</span>
-            <a href="https://github.com/lsjllxhc/Blender-DLSS5-fork/releases" target="_blank" rel="noopener">历史版本</a>
+            >
+              绿色便携包 (.zip)
+            </mdui-button>
           </div>
 
-          <div class="sys-note">
-            Windows 10 / 11 (x64) · 遵循 GPL-3.0 开源合规（需自备 nvngx_dlssnr.dll）
+          <div class="sub-links">
+            <mdui-chip
+              icon="open_in_new"
+              href="https://github.com/lsjllxhc/Blender-DLSS5-fork"
+              target="_blank"
+            >
+              GitHub 仓库与文档
+            </mdui-chip>
+            <mdui-chip
+              icon="history"
+              href="https://github.com/lsjllxhc/Blender-DLSS5-fork/releases"
+              target="_blank"
+            >
+              所有历史版本
+            </mdui-chip>
           </div>
-        </div>
-      </section>
 
-      <section class="about-showcase" aria-hidden="true">
-        <div class="blender-window">
-          <div class="win-titlebar">
-            <div class="win-title-left">
-              <img src="./assets/blender.svg" alt="">
-              <span>Compositor — Native DLSS 5 Pipeline (GPU)</span>
-            </div>
-            <div class="win-dots">
-              <span></span><span></span><span></span>
-            </div>
-          </div>
+          <p class="footnote">
+            适用于 Windows 10 / 11 (x64) · 遵循 GPL-3.0 开源合规（不包含闭源 DLL，需自备 nvngx_dlssnr.dll）
+          </p>
+        </section>
 
-          <div class="node-canvas">
-            <svg class="wires-svg" viewBox="0 0 600 310" preserveAspectRatio="none">
-              <path d="M 152 88 C 185 88, 185 82, 214 82" stroke="#c7c729" stroke-width="2.2" fill="none" />
-              <path d="M 152 110 C 185 110, 185 104, 214 104" stroke="#a1a1a1" stroke-width="1.8" fill="none" />
-              <path d="M 152 132 C 185 132, 185 126, 214 126" stroke="#6363c7" stroke-width="1.8" fill="none" />
-              <path d="M 404 82 C 434 82, 434 94, 462 94" stroke="#c7c729" stroke-width="2.2" fill="none" />
-            </svg>
-
-            <!-- Render Layers Node -->
-            <div class="b-node" style="left: 22px; top: 48px; width: 130px;">
-              <div class="b-node-header hdr-input">
-                <span>渲染层</span>
+        <section>
+          <mdui-card variant="filled" class="showcase-card">
+            <div class="showcase-header">
+              <div class="showcase-title-group">
+                <span class="showcase-title">CompositorNodeDLSS5</span>
+                <span class="showcase-sub">Native C++ Neural Rendering Pipeline</span>
               </div>
-              <div class="b-node-body">
-                <div class="socket-row"><span></span><span>Image <i class="sock sock-color"></i></span></div>
-                <div class="socket-row"><span></span><span>Depth <i class="sock sock-float"></i></span></div>
-                <div class="socket-row"><span></span><span>Vector <i class="sock sock-vec"></i></span></div>
-              </div>
+              <mdui-chip elevated icon="memory">RTX 50 Series</mdui-chip>
             </div>
 
-            <!-- Native DLSS 5 Node -->
-            <div class="b-node b-node-active" style="left: 214px; top: 38px; width: 190px;">
-              <div class="b-node-header hdr-filter">
-                <span>DLSS 5</span>
-                <span style="font-size:10px;color:#8ee000;">NR</span>
-              </div>
-              <div class="b-node-body">
-                <div class="socket-row">
-                  <span><i class="sock sock-color"></i> Image</span>
-                  <span>Image <i class="sock sock-color"></i></span>
-                </div>
-                <div class="socket-row"><span><i class="sock sock-float"></i> Depth</span><span></span></div>
-                <div class="socket-row"><span><i class="sock sock-vec"></i> Motion</span><span></span></div>
-                <div class="prop-pill"><span>Preset</span><span>Optimized (FP8)</span></div>
-                <div class="prop-pill"><span>Style</span><span>Cinematic</span></div>
-                <div class="prop-pill"><span>Preserve HDR</span><span>ON</span></div>
-              </div>
-            </div>
+            <mdui-divider></mdui-divider>
 
-            <!-- Group Output / Glare Node -->
-            <div class="b-node" style="left: 462px; top: 54px; width: 116px;">
-              <div class="b-node-header hdr-output">
-                <span>组输出</span>
-              </div>
-              <div class="b-node-body">
-                <div class="socket-row"><span><i class="sock sock-color"></i> Image</span><span></span></div>
-              </div>
-            </div>
+            <mdui-list>
+              <mdui-list-item
+                nonclickable
+                icon="layers"
+                headline="原生内存直通管线"
+                description="支持 3D 视口实时合成与下游眩光 (Glare) 串联，零临时文件落盘"
+              ></mdui-list-item>
+              <mdui-list-item
+                nonclickable
+                icon="speed"
+                headline="多线程条带化 OCIO 加速"
+                description="L1/L2 缓存驻留并行色彩转换、持久化缓冲池与原生 FP16/FP32 显存直传"
+              ></mdui-list-item>
+              <mdui-list-item
+                nonclickable
+                icon="tune"
+                headline="全套模型参数与实时 HUD"
+                description="支持 Preset / Style 热切换、1~16 层迭代、HDR 保护与右下角性能叠层"
+              ></mdui-list-item>
+            </mdui-list>
 
-            <!-- Bottom-Right Native HUD -->
-            <div class="dlss-hud">
-              <div><span class="hud-accent">DLSS 5</span> · Optimized (FP8) · Cinematic [Z+Vec]</div>
-              <div>38.8 FPS (25.8 ms) | prep 7.9 · dlss 5.9 · out 12.0 ms</div>
+            <mdui-divider></mdui-divider>
+
+            <div class="showcase-chips">
+              <mdui-chip>OptiX 8.0</mdui-chip>
+              <mdui-chip>CUDA</mdui-chip>
+              <mdui-chip>DLSS RR</mdui-chip>
+              <mdui-chip>Vulkan</mdui-chip>
+              <mdui-chip>GPL-3.0</mdui-chip>
             </div>
-          </div>
-        </div>
-      </section>
-    </div>
-  </main>
+          </mdui-card>
+        </section>
+      </div>
+    </mdui-layout-main>
+  </mdui-layout>
 
   <script>
-    // Automatically sync latest GitHub Release tag and Setup/ZIP download links
     (async () => {
       try {
         const res = await fetch("https://api.github.com/repos/lsjllxhc/Blender-DLSS5-fork/releases/latest");
@@ -570,9 +337,7 @@
             document.getElementById("link-zip").setAttribute("href", zipAsset.browser_download_url);
           }
         }
-      } catch (_) {
-        // Keep built-in v5.3.1-r3 direct download links on offline/rate-limit
-      }
+      } catch (_) {}
     })();
   </script>
 </body>
