@@ -20,6 +20,7 @@
 #include "DNA_screen_types.h"
 #include "DNA_space_types.h"
 #include "DNA_text_types.h"
+#include "DNA_userdef_types.h"
 #include "DNA_world_types.h"
 
 #include "BLI_array.hh"
@@ -1931,12 +1932,42 @@ static void node_draw_panels_background(const bNode &node)
   float panel_color[4];
   ui::theme::get_color_4fv(TH_PANEL_SUB_BACK, panel_color);
   /* Increase contrast in nodes a bit. */
-  panel_color[3] *= 1.5f;
+  panel_color[3] = std::min(1.0f, panel_color[3] * 1.5f);
   const rctf &draw_bounds = node.runtime->draw_bounds;
+  const bTheme *btheme = ui::theme::theme_get();
+  const bool is_md3 = btheme != nullptr && btheme->tui.ui_style == UI_STYLE_MD3;
+
+  const nodes::NodeDeclaration &node_decl = *node.declaration();
+  if (is_md3) {
+    /* Material Design 3 inset rounded tonal sub-cards inside nodes. */
+    const float inset_x = 4.5f * UI_SCALE_FAC;
+    const float inset_y = 2.0f * UI_SCALE_FAC;
+    for (const int panel_i : node_decl.panels.index_range()) {
+      const bke::bNodePanelRuntime &panel_runtime = node.runtime->panels[panel_i];
+      if (!panel_runtime.content_extent.has_value()) {
+        continue;
+      }
+      const float min_y = panel_runtime.content_extent->fill_node_end ?
+                              (draw_bounds.ymin + inset_x) :
+                              (panel_runtime.content_extent->min_y + inset_y);
+      const float max_y = panel_runtime.content_extent->max_y - inset_y * 0.5f;
+      if (max_y <= min_y + 2.0f || draw_bounds.xmax - draw_bounds.xmin <= 2.0f * inset_x + 4.0f) {
+        continue;
+      }
+      const rctf content_rect = {
+          draw_bounds.xmin + inset_x,
+          draw_bounds.xmax - inset_x,
+          min_y,
+          max_y,
+      };
+      ui::draw_roundbox_corner_set(ui::CNR_ALL);
+      ui::draw_roundbox_4fv(&content_rect, true, BASIS_RAD * 1.15f, panel_color);
+    }
+    return;
+  }
 
   const nodes::PanelDeclaration *final_panel_decl = nullptr;
 
-  const nodes::NodeDeclaration &node_decl = *node.declaration();
   for (const int panel_i : node_decl.panels.index_range()) {
     const nodes::PanelDeclaration &panel_decl = *node_decl.panels[panel_i];
     const bke::bNodePanelRuntime &panel_runtime = node.runtime->panels[panel_i];

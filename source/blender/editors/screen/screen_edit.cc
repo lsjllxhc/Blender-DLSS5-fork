@@ -877,6 +877,7 @@ void ED_region_remove(bContext *C, ScrArea *area, ARegion *region)
 
 void ED_region_exit(bContext *C, ARegion *region)
 {
+  ED_region_md3_ripple_clear(region);
   wmWindowManager *wm = CTX_wm_manager(C);
   wmWindow *win = CTX_wm_window(C);
   ARegion *prevar = CTX_wm_region(C);

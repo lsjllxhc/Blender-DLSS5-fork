@@ -21,6 +21,7 @@
 #include "DNA_curveprofile_types.h"
 #include "DNA_scene_types.h"
 #include "DNA_screen_types.h"
+#include "DNA_userdef_types.h"
 
 #include "BLI_array.hh"
 #include "BLI_array_utils_c.hh"
@@ -10586,6 +10587,23 @@ static int handle_button_event(bContext *C, const wmEvent *event, Button *but)
         ATTR_FALLTHROUGH;
       default:
         break;
+    }
+
+    /* Trigger Material Design 3 click ripple before button execution mutates active state. */
+    if (event->type == LEFTMOUSE && event->val == KM_PRESS && ui_md3_button_supports_ripple(but)) {
+      const bTheme *btheme = theme::theme_get();
+      if (btheme && btheme->tui.ui_style == UI_STYLE_MD3) {
+        const uint64_t but_id = ui_md3_button_ripple_id(but);
+        if (but_id != 0) {
+          rcti but_px_rect;
+          button_to_pixelrect(&but_px_rect, region, block, but);
+          const int click_region_xy[2] = {
+              event->xy[0] - region->winrct.xmin,
+              event->xy[1] - region->winrct.ymin,
+          };
+          ED_region_md3_ripple_trigger(region, but_id, but_px_rect, click_region_xy);
+        }
+      }
     }
 
     /* handle button type specific events */

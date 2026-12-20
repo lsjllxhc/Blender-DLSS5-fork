@@ -1237,6 +1237,8 @@ void draw_layout_panels_backdrop(const ARegion *region,
                                  float subpanel_backcolor[4])
 {
   /* Draw backdrops for layout panels. */
+  const bTheme *btheme = theme::theme_get();
+  const bool is_md3 = btheme != nullptr && btheme->tui.ui_style == UI_STYLE_MD3;
   const float aspect = block_is_popup_any(panel->runtime->block) ? panel->runtime->block->aspect :
                                                                    1.0f;
 
@@ -1254,9 +1256,33 @@ void draw_layout_panels_backdrop(const ARegion *region,
       /* Skip layout panels that scrolled to the top of the block rectangle. */
       continue;
     }
-    /* If the layout panel is at the end of the root panel, it's bottom corners are rounded. */
     const bool is_main_panel_end = panel_blockspace.ymin - panel->runtime->block->rect.ymin <
                                    (10.0f * UI_SCALE_FAC / aspect);
+    if (is_md3) {
+      if (is_main_panel_end) {
+        panel_blockspace.ymin = panel->runtime->block->rect.ymin;
+      }
+      panel_blockspace.ymax = std::min(panel_blockspace.ymax, panel->runtime->block->rect.ymax);
+
+      rcti panel_pixelspace = rect_to_pixelrect(region, panel->runtime->block, &panel_blockspace);
+      rctf panel_pixelspacef;
+      BLI_rctf_rcti_copy(&panel_pixelspacef, &panel_pixelspace);
+      const float inset_x = 5.0f * UI_SCALE_FAC / aspect;
+      const float inset_y = 2.0f * UI_SCALE_FAC / aspect;
+      panel_pixelspacef.xmin += inset_x;
+      panel_pixelspacef.xmax -= inset_x;
+      panel_pixelspacef.ymin += is_main_panel_end ? inset_x : inset_y;
+      panel_pixelspacef.ymax -= inset_y;
+      if (panel_pixelspacef.xmax > panel_pixelspacef.xmin + 4.0f &&
+          panel_pixelspacef.ymax > panel_pixelspacef.ymin + 2.0f)
+      {
+        draw_roundbox_corner_set(CNR_ALL);
+        draw_roundbox_4fv(&panel_pixelspacef, true, radius * 0.78f, subpanel_backcolor);
+      }
+      continue;
+    }
+
+    /* If the layout panel is at the end of the root panel, it's bottom corners are rounded. */
     if (is_main_panel_end) {
       panel_blockspace.ymin = panel->runtime->block->rect.ymin;
       draw_roundbox_corner_set(CNR_BOTTOM_RIGHT | CNR_BOTTOM_LEFT);
@@ -1303,6 +1329,7 @@ static void panel_draw_aligned_backdrop(const ARegion *region,
   }
 
   const bTheme *btheme = theme::theme_get();
+  const bool is_md3 = btheme != nullptr && btheme->tui.ui_style == UI_STYLE_MD3;
   const float aspect = panel->runtime->block->aspect;
   const float radius = btheme->tui.panel_roundness * U.widget_unit * 0.5f / aspect;
 
@@ -1315,7 +1342,8 @@ static void panel_draw_aligned_backdrop(const ARegion *region,
     const float shadow_width = is_dragging ? max_ii(int(16.0f * UI_SCALE_FAC),
                                                     theme::get_menu_shadow_width()) :
                                              theme::get_menu_shadow_width();
-    const int roundboxalign = is_open ? CNR_BOTTOM_RIGHT | CNR_BOTTOM_LEFT : CNR_ALL;
+    const int roundboxalign = (is_md3 || !is_open) ? CNR_ALL :
+                                                     (CNR_BOTTOM_RIGHT | CNR_BOTTOM_LEFT);
 
     rctf box_rect;
     box_rect.xmin = rect->xmin;
@@ -1323,6 +1351,64 @@ static void panel_draw_aligned_backdrop(const ARegion *region,
     box_rect.ymin = is_open ? rect->ymin : header_rect->ymin;
     box_rect.ymax = header_rect->ymax;
     panel_draw_softshadow(&box_rect, roundboxalign, radius, shadow_width);
+  }
+
+  if (is_md3) {
+    /* Material Design 3 unified tonal panel card & inset rounded subpanel cards. */
+    if (!is_subpanel && has_header) {
+      float card_color[4];
+      if (panel_matches_search_filter(panel)) {
+        theme::get_color_type_4fv(TH_MATCH, SPACE_PROPERTIES, card_color);
+      }
+      else if (is_open) {
+        theme::get_color_4fv(TH_PANEL_BACK, card_color);
+      }
+      else {
+        theme::get_color_4fv(TH_PANEL_HEADER, card_color);
+      }
+
+      rctf box_rect;
+      box_rect.xmin = rect->xmin;
+      box_rect.xmax = rect->xmax;
+      box_rect.ymin = is_open ? rect->ymin : header_rect->ymin;
+      box_rect.ymax = header_rect->ymax;
+      draw_roundbox_corner_set(CNR_ALL);
+      draw_roundbox_4fv(&box_rect, true, radius, card_color);
+
+      if (is_open) {
+        float subpanel_backcolor[4];
+        theme::get_color_4fv(TH_PANEL_SUB_BACK, subpanel_backcolor);
+        draw_layout_panels_backdrop(region, panel, radius, subpanel_backcolor);
+      }
+    }
+    else if (is_open || !has_header) {
+      float panel_backcolor[4];
+      if (!has_header) {
+        theme::get_color_4fv(TH_BACK, panel_backcolor);
+      }
+      else {
+        theme::get_color_4fv(TH_PANEL_SUB_BACK, panel_backcolor);
+      }
+
+      const float pad_x = is_subpanel ? (5.0f * UI_SCALE_FAC / aspect) : 0.0f;
+      const float pad_y = is_subpanel ? (2.0f * UI_SCALE_FAC / aspect) : 0.0f;
+      rctf box_rect;
+      box_rect.xmin = rect->xmin + pad_x;
+      box_rect.xmax = rect->xmax - pad_x;
+      box_rect.ymin = rect->ymin + pad_x;
+      box_rect.ymax = (is_subpanel && has_header) ? (header_rect->ymax - pad_y) : rect->ymax;
+      draw_roundbox_corner_set(CNR_ALL);
+      draw_roundbox_4fv(
+          &box_rect, true, is_subpanel ? (radius * 0.78f) : radius, panel_backcolor);
+
+      float subpanel_backcolor[4];
+      theme::get_color_4fv(TH_PANEL_SUB_BACK, subpanel_backcolor);
+      draw_layout_panels_backdrop(region, panel, radius, subpanel_backcolor);
+    }
+
+    GPU_blend(GPU_BLEND_NONE);
+    immUnbindProgram();
+    return;
   }
 
   /* Panel backdrop. */

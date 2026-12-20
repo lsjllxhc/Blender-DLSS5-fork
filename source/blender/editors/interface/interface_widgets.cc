@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <list>
@@ -36,6 +37,7 @@
 #include "BLF_api.hh"
 
 #include "ED_node.hh"
+#include "ED_screen.hh"
 
 #include "UI_interface_icons.hh"
 #include "UI_view2d.hh"
@@ -61,6 +63,49 @@
 #endif
 
 namespace blender::ui {
+
+static bool ui_is_md3_style()
+{
+  const bTheme *btheme = theme::theme_get();
+  return btheme != nullptr && btheme->tui.ui_style == UI_STYLE_MD3;
+}
+
+struct MD3DrawRippleContext {
+  bool active = false;
+  float click_region_xy[2] = {0.0f, 0.0f};
+  float abs_ripple_param = 0.0f;
+};
+
+static MD3DrawRippleContext g_md3_draw_ripple;
+
+struct ScopedMD3ButtonRipple {
+  MD3DrawRippleContext prev;
+
+  ScopedMD3ButtonRipple(const ARegion *region,
+                        const Button *but,
+                        const rcti *but_px_rect,
+                        const bool enable)
+      : prev(g_md3_draw_ripple)
+  {
+    g_md3_draw_ripple = {};
+    if (enable && region != nullptr && but != nullptr && but_px_rect != nullptr) {
+      const uint64_t but_id = ui_md3_button_ripple_id(but);
+      if (but_id != 0) {
+        g_md3_draw_ripple.active = ED_region_md3_ripple_eval(
+            region,
+            but_id,
+            *but_px_rect,
+            g_md3_draw_ripple.click_region_xy,
+            &g_md3_draw_ripple.abs_ripple_param);
+      }
+    }
+  }
+
+  ~ScopedMD3ButtonRipple()
+  {
+    g_md3_draw_ripple = prev;
+  }
+};
 
 /* -------------------------------------------------------------------- */
 /** \name Local Enums/Defines
@@ -612,6 +657,9 @@ static void widget_init(WidgetBase *wtb)
 
   wtb->uniform_params.shade_dir = 1.0f;
   wtb->uniform_params.alpha_discard = 1.0f;
+  wtb->uniform_params.ripple_center[0] = 0.0f;
+  wtb->uniform_params.ripple_center[1] = 0.0f;
+  wtb->uniform_params.ripple_param = 0.0f;
 }
 
 /** \} */
@@ -624,6 +672,9 @@ static void widget_init(WidgetBase *wtb)
 static void round_box__edges(
     WidgetBase *wt, int roundboxalign, const rcti *rect, float rad, float radi)
 {
+  const int soft_align = (roundboxalign >> 8) & CNR_ALL;
+  roundboxalign &= CNR_ALL;
+
   float vec[WIDGET_CURVE_RESOLU][2], veci[WIDGET_CURVE_RESOLU][2];
   const float minx = rect->xmin, miny = rect->ymin, maxx = rect->xmax, maxy = rect->ymax;
   const float minxi = minx + U.pixelsize; /* Bounding-box inner. */
@@ -647,7 +698,9 @@ static void round_box__edges(
                        1 :
                        2;
 
-  const int minsize = min_ii(BLI_rcti_size_x(rect) * hnum, BLI_rcti_size_y(rect) * vnum);
+  const int minsize = (soft_align != 0) ?
+                          min_ii(BLI_rcti_size_x(rect), BLI_rcti_size_y(rect)) :
+                          min_ii(BLI_rcti_size_x(rect) * hnum, BLI_rcti_size_y(rect) * vnum);
 
   if (2.0f * rad > minsize) {
     rad = 0.5f * minsize;
@@ -661,10 +714,18 @@ static void round_box__edges(
   wt->uniform_params.radi = radi;
   wt->uniform_params.facxi = facxi;
   wt->uniform_params.facyi = facyi;
-  wt->uniform_params.round_corners[0] = (roundboxalign & CNR_BOTTOM_LEFT) ? 1.0f : 0.0f;
-  wt->uniform_params.round_corners[1] = (roundboxalign & CNR_BOTTOM_RIGHT) ? 1.0f : 0.0f;
-  wt->uniform_params.round_corners[2] = (roundboxalign & CNR_TOP_RIGHT) ? 1.0f : 0.0f;
-  wt->uniform_params.round_corners[3] = (roundboxalign & CNR_TOP_LEFT) ? 1.0f : 0.0f;
+  wt->uniform_params.round_corners[0] = (roundboxalign & CNR_BOTTOM_LEFT) ?
+                                            1.0f :
+                                            ((soft_align & CNR_BOTTOM_LEFT) ? 0.30f : 0.0f);
+  wt->uniform_params.round_corners[1] = (roundboxalign & CNR_BOTTOM_RIGHT) ?
+                                            1.0f :
+                                            ((soft_align & CNR_BOTTOM_RIGHT) ? 0.30f : 0.0f);
+  wt->uniform_params.round_corners[2] = (roundboxalign & CNR_TOP_RIGHT) ?
+                                            1.0f :
+                                            ((soft_align & CNR_TOP_RIGHT) ? 0.30f : 0.0f);
+  wt->uniform_params.round_corners[3] = (roundboxalign & CNR_TOP_LEFT) ?
+                                            1.0f :
+                                            ((soft_align & CNR_TOP_LEFT) ? 0.30f : 0.0f);
   BLI_rctf_rcti_copy(&wt->uniform_params.rect, rect);
   BLI_rctf_init(&wt->uniform_params.recti, minxi, maxxi, minyi, maxyi);
 
@@ -1158,17 +1219,18 @@ static void draw_widgetbase_batch(WidgetBase *wtb)
   }
 }
 
-static void widgetbase_draw(WidgetBase *wtb, const uiWidgetColors *wcol)
+static void widgetbase_draw_ex(WidgetBase *wtb, const uiWidgetColors *wcol, const bool allow_ripple)
 {
   uchar inner_col1[4] = {0};
   uchar inner_col2[4] = {0};
   uchar emboss_col[4] = {0};
   uchar outline_col[4] = {0};
   uchar tria_col[4] = {0};
+  const bool is_md3 = ui_is_md3_style();
 
   /* backdrop non AA */
   if (wtb->draw_inner) {
-    if (wcol->shaded == 0) {
+    if (wcol->shaded == 0 || is_md3) {
       /* simple fill */
       inner_col1[0] = inner_col2[0] = wcol->inner[0];
       inner_col1[1] = inner_col2[1] = wcol->inner[1];
@@ -1188,8 +1250,9 @@ static void widgetbase_draw(WidgetBase *wtb, const uiWidgetColors *wcol)
     outline_col[3] = wcol->outline[3];
   }
 
-  /* Draw emboss only if the outline is not fully transparent, it looks like a gap otherwise. */
-  if (wtb->draw_emboss && wcol->outline[3] != 0.0f) {
+  /* Draw emboss only if the outline is not fully transparent, it looks like a gap otherwise.
+   * Material Design 3 widgets use flat tonal elevation rather than 1px bevel emboss. */
+  if (!is_md3 && wtb->draw_emboss && wcol->outline[3] != 0.0f) {
     theme::get_color_4ubv(TH_WIDGET_EMBOSS, emboss_col);
   }
 
@@ -1200,8 +1263,21 @@ static void widgetbase_draw(WidgetBase *wtb, const uiWidgetColors *wcol)
     tria_col[3] = wcol->item[3];
   }
 
+  if (is_md3 && allow_ripple && wtb->draw_inner && g_md3_draw_ripple.active) {
+    wtb->uniform_params.ripple_center[0] = g_md3_draw_ripple.click_region_xy[0] -
+                                           wtb->uniform_params.rect.xmin;
+    wtb->uniform_params.ripple_center[1] = g_md3_draw_ripple.click_region_xy[1] -
+                                           wtb->uniform_params.rect.ymin;
+    const bool use_dark_ink = (inner_col1[3] >= 64) &&
+                              (srgb_to_grayscale_byte(inner_col1) > 155);
+    wtb->uniform_params.ripple_param = use_dark_ink ? -g_md3_draw_ripple.abs_ripple_param :
+                                                      g_md3_draw_ripple.abs_ripple_param;
+  }
+
   /* Draw everything in one draw-call. */
-  if (inner_col1[3] || inner_col2[3] || outline_col[3] || emboss_col[3] || tria_col[3]) {
+  if (inner_col1[3] || inner_col2[3] || outline_col[3] || emboss_col[3] || tria_col[3] ||
+      (wtb->uniform_params.ripple_param != 0.0f))
+  {
     widgetbase_set_uniform_colors_ubv(
         wtb, inner_col1, inner_col2, outline_col, emboss_col, tria_col);
 
@@ -1209,6 +1285,11 @@ static void widgetbase_draw(WidgetBase *wtb, const uiWidgetColors *wcol)
     draw_widgetbase_batch(wtb);
     GPU_blend(GPU_BLEND_NONE);
   }
+}
+
+static void widgetbase_draw(WidgetBase *wtb, const uiWidgetColors *wcol)
+{
+  widgetbase_draw_ex(wtb, wcol, true);
 }
 
 /* widgetbase_draw variation for drawing colors, with full float color for wide gamut. */
@@ -3296,6 +3377,12 @@ static void widget_type_color_disabled(WidgetType *wt, const WidgetStateInfo *st
 
 static void widget_active_color(uiWidgetColors *wcol)
 {
+  if (ui_is_md3_style()) {
+    /* Material Design 3 State Layer: 10% on-surface overlay without HSL saturation distortion. */
+    color_blend_v3_v3(wcol->inner, wcol->text, 0.10f);
+    color_blend_v4_v4v4(wcol->outline, wcol->outline, wcol->outline_sel, 0.45f);
+    return;
+  }
   const bool dark = (srgb_to_grayscale_byte(wcol->text) > srgb_to_grayscale_byte(wcol->inner));
   color_mul_hsl_v3(wcol->inner, 1.0f, 1.15f, dark ? 1.2f : 1.1f);
   color_blend_v4_v4v4(wcol->outline, wcol->outline, wcol->outline_sel, 0.5f);
@@ -4324,7 +4411,8 @@ static void widget_numbut_draw(const Button *but,
 
     rect_zone = *rect;
     rect_zone.xmax = rect->xmin + handle_width + U.pixelsize;
-    roundboxalign_zone = roundboxalign & ~(CNR_TOP_RIGHT | CNR_BOTTOM_RIGHT);
+    const int cut_right = CNR_TOP_RIGHT | CNR_BOTTOM_RIGHT;
+    roundboxalign_zone = roundboxalign & ~(cut_right | (cut_right << 8));
     round_box_edges(&wtb_zone, roundboxalign_zone, &rect_zone, rad);
 
     shape_preset_init_number_arrows(&wtb_zone.tria1, &rect_zone, 0.6f, 'l');
@@ -4347,7 +4435,8 @@ static void widget_numbut_draw(const Button *but,
 
     rect_zone = *rect;
     rect_zone.xmin = rect->xmax - handle_width - U.pixelsize;
-    roundboxalign_zone = roundboxalign & ~(CNR_TOP_LEFT | CNR_BOTTOM_LEFT);
+    const int cut_left = CNR_TOP_LEFT | CNR_BOTTOM_LEFT;
+    roundboxalign_zone = roundboxalign & ~(cut_left | (cut_left << 8));
     round_box_edges(&wtb_zone, roundboxalign_zone, &rect_zone, rad);
 
     shape_preset_init_number_arrows(&wtb_zone.tria2, &rect_zone, 0.6f, 'r');
@@ -4792,10 +4881,13 @@ static void widget_numslider(Button *but,
     }
 
     const float width = float(BLI_rcti_size_x(rect));
+    const bool is_md3 = ui_is_md3_style();
+    const int cut_right = CNR_TOP_RIGHT | CNR_BOTTOM_RIGHT;
     factor_ui = factor * width;
     /* The rectangle width needs to be at least twice the corner radius for the round corners
      * to be drawn properly. */
     const float min_width = 2.0f * rad;
+    bool soft_slider_right = false;
 
     if (factor_ui > width - rad) {
       /* Left part + middle part + right part. */
@@ -4803,21 +4895,54 @@ static void widget_numslider(Button *but,
     }
     else if (factor_ui > min_width) {
       /* Left part + middle part. */
-      roundboxalign_slider &= ~(CNR_TOP_RIGHT | CNR_BOTTOM_RIGHT);
+      roundboxalign_slider &= ~(cut_right | (cut_right << 8));
       rect1.xmax = rect1.xmin + factor_ui;
+      soft_slider_right = is_md3;
     }
     else {
       /* Left part */
-      roundboxalign_slider &= ~(CNR_TOP_RIGHT | CNR_BOTTOM_RIGHT);
+      roundboxalign_slider &= ~(cut_right | (cut_right << 8));
       rect1.xmax = rect1.xmin + min_width;
       factor_discard = factor_ui / min_width;
     }
 
     round_box_edges(&wtb1, roundboxalign_slider, &rect1, rad);
+    if (soft_slider_right) {
+      wtb1.uniform_params.round_corners[1] = 0.22f;
+      wtb1.uniform_params.round_corners[2] = 0.22f;
+    }
     wtb1.draw_outline = false;
     wtb1.draw_emboss = false;
     widgetbase_set_uniform_discard_factor(&wtb1, factor_discard);
     widgetbase_draw(&wtb1, wcol);
+
+    /* Material Design 3 tactile vertical pill slider stop/handle indicator. */
+    if (is_md3 && factor > 0.015f && factor < 0.985f && BLI_rcti_size_y(rect) >= 10) {
+      const int rect_h = BLI_rcti_size_y(rect);
+      const int handle_half_w = std::max(1, round_fl_to_int(1.25f * U.pixelsize));
+      const int handle_h = std::max(6, round_fl_to_int(rect_h * 0.52f));
+      const int cent_y = BLI_rcti_cent_y(rect);
+      const int cx = std::clamp(rect->xmin + round_fl_to_int(factor_ui),
+                                rect->xmin + round_fl_to_int(rad * 0.45f) + handle_half_w,
+                                rect->xmax - round_fl_to_int(rad * 0.45f) - handle_half_w);
+      rcti rect_handle = {
+          cx - handle_half_w,
+          cx + handle_half_w + 1,
+          cent_y - handle_h / 2,
+          cent_y - handle_h / 2 + handle_h,
+      };
+      uiWidgetColors wcol_handle = *wcol;
+      copy_v3_v3_uchar(wcol_handle.inner, wcol->text_sel);
+      wcol_handle.inner[3] = (state->but_flag & (UI_HOVER | UI_SELECT)) ? 235 : 185;
+      wcol_handle.shaded = 0;
+
+      WidgetBase wtb_handle;
+      widget_init(&wtb_handle);
+      wtb_handle.draw_outline = false;
+      wtb_handle.draw_emboss = false;
+      round_box_edges(&wtb_handle, CNR_ALL, &rect_handle, float(handle_half_w + 1));
+      widgetbase_draw_ex(&wtb_handle, &wcol_handle, false);
+    }
 
     copy_v3_v3_uchar(wcol->outline, outline);
 
@@ -5057,10 +5182,16 @@ static void widget_menu_itembut(uiWidgetColors *wcol,
   WidgetBase wtb;
   widget_init(&wtb);
 
+  const bool is_md3 = ui_is_md3_style();
   /* Padding on the sides. */
-  const float padding = zoom * 0.125f * U.widget_unit;
+  const float padding = zoom * (is_md3 ? 0.18f : 0.125f) * U.widget_unit;
   rect->xmin += padding;
   rect->xmax -= padding;
+
+  if (is_md3) {
+    wtb.draw_outline = false;
+    wtb.draw_emboss = false;
+  }
 
   const float rad = widget_radius_from_zoom(zoom, wcol);
 
@@ -5188,6 +5319,117 @@ static void widget_optionbut(uiWidgetColors *wcol,
   /* For a right aligned layout (signified by #BUT_TEXT_RIGHT), draw the text on the left of the
    * checkbox. */
   const bool text_before_widget = (state->but_drawflag & BUT_TEXT_RIGHT);
+
+  if (ui_is_md3_style()) {
+    const int avail_w = BLI_rcti_size_x(rect);
+    const int avail_h = BLI_rcti_size_y(rect);
+    const bool is_on = (state->but_flag & UI_SELECT) &&
+                       !(state->but_drawflag & BUT_INDETERMINATE);
+    const bool is_indeterminate = (state->but_drawflag & BUT_INDETERMINATE) != 0;
+
+    int sw_h = std::max(6, round_fl_to_int(avail_h * 0.70f));
+    int sw_w = std::max(sw_h + 2, round_fl_to_int(sw_h * 1.64f));
+    if (avail_w < sw_w + 2) {
+      /* Compact square cell (e.g. node or panel header checkbox): fit a proportional pill inside
+       * the cell without overflowing into neighboring widgets. */
+      sw_w = std::max(6, avail_w - 2);
+      sw_h = std::clamp(round_fl_to_int(sw_w * 0.62f), 4, std::max(4, avail_h - 2));
+    }
+
+    const int cent_y = BLI_rcti_cent_y(rect);
+    const int margin_x = std::max(1, round_fl_to_int(U.pixelsize));
+    rcti rect_track;
+    rect_track.ymin = cent_y - sw_h / 2;
+    rect_track.ymax = rect_track.ymin + sw_h;
+    if (text_before_widget) {
+      rect_track.xmax = rect->xmax - margin_x;
+      rect_track.xmin = rect_track.xmax - sw_w;
+    }
+    else {
+      rect_track.xmin = rect->xmin + margin_x;
+      rect_track.xmax = rect_track.xmin + sw_w;
+    }
+
+    uiWidgetColors wcol_track = *wcol;
+    wcol_track.shaded = 0;
+    if (is_indeterminate) {
+      color_blend_v4_v4v4(wcol_track.inner, wcol->inner, wcol->inner_sel, 0.65f);
+    }
+
+    WidgetBase wtb_track;
+    widget_init(&wtb_track);
+    wtb_track.draw_emboss = false;
+    wtb_track.draw_outline = !is_on;
+    round_box_edges(&wtb_track, CNR_ALL, &rect_track, 0.5f * float(sw_h));
+    if (is_indeterminate && sw_h < 8) {
+      shape_preset_trias_from_rect_dash(&wtb_track.tria1, &rect_track);
+    }
+    widgetbase_draw(&wtb_track, &wcol_track);
+
+    /* Draw circular MD3 switch thumb when zoom/size permits. */
+    if (sw_h >= 7) {
+      const int pad_on = std::max(1, round_fl_to_int(1.6f * U.pixelsize));
+      const int pad_off = std::max(2, round_fl_to_int(2.6f * U.pixelsize));
+      const int thumb_d = is_on ? std::max(3, sw_h - 2 * pad_on) :
+                                  std::max(3, sw_h - 2 * pad_off);
+      const int thumb_cy = BLI_rcti_cent_y(&rect_track);
+      int thumb_xmin;
+      if (is_indeterminate) {
+        thumb_xmin = BLI_rcti_cent_x(&rect_track) - thumb_d / 2;
+      }
+      else if (is_on) {
+        thumb_xmin = rect_track.xmax - pad_on - thumb_d;
+      }
+      else {
+        thumb_xmin = rect_track.xmin + pad_off;
+      }
+
+      rcti rect_thumb = {
+          thumb_xmin,
+          thumb_xmin + thumb_d,
+          thumb_cy - thumb_d / 2,
+          thumb_cy - thumb_d / 2 + thumb_d,
+      };
+
+      uiWidgetColors wcol_thumb = *wcol;
+      wcol_thumb.shaded = 0;
+      if (is_on) {
+        copy_v3_v3_uchar(wcol_thumb.inner, wcol->item);
+        wcol_thumb.inner[3] = 255;
+        /* Micro-checkmark inside the active thumb uses track primary color for crisp contrast. */
+        copy_v3_v3_uchar(wcol_thumb.item, wcol->inner_sel);
+        wcol_thumb.item[3] = 255;
+      }
+      else {
+        copy_v3_v3_uchar(wcol_thumb.inner, wcol->outline);
+        color_blend_v3_v3(wcol_thumb.inner, wcol->text, 0.35f);
+        wcol_thumb.inner[3] = (state->but_flag & UI_HOVER) ? 245 : 215;
+      }
+
+      WidgetBase wtb_thumb;
+      widget_init(&wtb_thumb);
+      wtb_thumb.draw_outline = false;
+      wtb_thumb.draw_emboss = false;
+      round_box_edges(&wtb_thumb, CNR_ALL, &rect_thumb, 0.5f * float(thumb_d));
+      if (is_indeterminate) {
+        shape_preset_trias_from_rect_dash(&wtb_thumb.tria1, &rect_thumb);
+      }
+      else if (is_on && thumb_d >= round_fl_to_int(8.0f * U.pixelsize)) {
+        shape_preset_trias_from_rect_checkmark(&wtb_thumb.tria1, &rect_thumb);
+      }
+      widgetbase_draw_ex(&wtb_thumb, &wcol_thumb, false);
+    }
+
+    const int text_offset = std::max(2, round_fl_to_int(avail_h * 0.24f));
+    if (text_before_widget) {
+      rect->xmax = rect_track.xmin - text_offset;
+    }
+    else {
+      rect->xmin = rect_track.xmax + text_offset;
+    }
+    return;
+  }
+
   rcti recttemp = *rect;
 
   WidgetBase wtb;
@@ -5428,6 +5670,48 @@ static void widget_tab(Button *but,
 #endif
   wtb.draw_emboss = draw_emboss(but);
   widgetbase_draw(&wtb, wcol);
+
+  /* Material Design 3 Primary Active Tab Indicator Pill. */
+  if (ui_is_md3_style() && is_active) {
+    const int tab_w = BLI_rcti_size_x(rect);
+    const int tab_h = BLI_rcti_size_y(rect);
+    const int bar_thick = std::max(2, round_fl_to_int(2.6f * U.pixelsize));
+    rcti rect_ind = *rect;
+    if (tab_w >= tab_h) {
+      const int ind_w = std::max(bar_thick * 2, round_fl_to_int(tab_w * 0.52f));
+      const int cx = BLI_rcti_cent_x(rect);
+      rect_ind.xmin = cx - ind_w / 2;
+      rect_ind.xmax = rect_ind.xmin + ind_w;
+      rect_ind.ymax = rect->ymin + bar_thick;
+      rect_ind.ymin = rect->ymin;
+    }
+    else {
+      const int ind_h = std::max(bar_thick * 2, round_fl_to_int(tab_h * 0.52f));
+      const int cy = BLI_rcti_cent_y(rect);
+      rect_ind.ymin = cy - ind_h / 2;
+      rect_ind.ymax = rect_ind.ymin + ind_h;
+      if ((roundboxalign & CNR_TOP_LEFT) && !(roundboxalign & CNR_TOP_RIGHT)) {
+        rect_ind.xmin = rect->xmax - bar_thick;
+        rect_ind.xmax = rect->xmax;
+      }
+      else {
+        rect_ind.xmin = rect->xmin;
+        rect_ind.xmax = rect->xmin + bar_thick;
+      }
+    }
+
+    uiWidgetColors wcol_ind = *wcol;
+    theme::get_color_3ubv(TH_LINK, wcol_ind.inner);
+    wcol_ind.inner[3] = 255;
+    wcol_ind.shaded = 0;
+
+    WidgetBase wtb_ind;
+    widget_init(&wtb_ind);
+    wtb_ind.draw_outline = false;
+    wtb_ind.draw_emboss = false;
+    round_box_edges(&wtb_ind, CNR_ALL, &rect_ind, float(bar_thick));
+    widgetbase_draw_ex(&wtb_ind, &wcol_ind, false);
+  }
 
   /* We are drawing on top of widget bases. Flush cache. */
   GPU_blend(GPU_BLEND_ALPHA);
@@ -5676,16 +5960,39 @@ static WidgetType *widget_type(WidgetStyle type)
 static int widget_roundbox_set(Button *but, rcti *rect)
 {
   int roundbox = CNR_ALL;
+  const bool is_md3 = ui_is_md3_style();
 
   /* alignment */
   if ((but->drawflag & BUT_ALIGN) && but->type != ButtonType::Pulldown) {
-
-    /* popup_block_position and #widget_roundbox_set has this correction too, keep in sync */
-    if (but->drawflag & (BUT_ALIGN_TOP | BUT_ALIGN_STITCH_TOP)) {
-      rect->ymax += U.pixelsize;
+    if (is_md3) {
+      /* Material Design 3 Expressive Connected Button Groups: 2px total segmented gap instead of
+       * overlapping borders, paired with soft inner corner radii encoded in bits 8..11. */
+      const int gap = 1;
+      if (BLI_rcti_size_y(rect) >= 8) {
+        if (but->drawflag & (BUT_ALIGN_TOP | BUT_ALIGN_STITCH_TOP)) {
+          rect->ymax -= gap;
+        }
+        if (but->drawflag & BUT_ALIGN_DOWN) {
+          rect->ymin += gap;
+        }
+      }
+      if (BLI_rcti_size_x(rect) >= 8) {
+        if (but->drawflag & (BUT_ALIGN_LEFT | BUT_ALIGN_STITCH_LEFT)) {
+          rect->xmin += gap;
+        }
+        if (but->drawflag & BUT_ALIGN_RIGHT) {
+          rect->xmax -= gap;
+        }
+      }
     }
-    if (but->drawflag & (BUT_ALIGN_LEFT | BUT_ALIGN_STITCH_LEFT)) {
-      rect->xmin -= U.pixelsize;
+    else {
+      /* popup_block_position and #widget_roundbox_set has this correction too, keep in sync */
+      if (but->drawflag & (BUT_ALIGN_TOP | BUT_ALIGN_STITCH_TOP)) {
+        rect->ymax += U.pixelsize;
+      }
+      if (but->drawflag & (BUT_ALIGN_LEFT | BUT_ALIGN_STITCH_LEFT)) {
+        rect->xmin -= U.pixelsize;
+      }
     }
 
     switch (but->drawflag & BUT_ALIGN) {
@@ -5716,6 +6023,11 @@ static int widget_roundbox_set(Button *but, rcti *rect)
       default:
         roundbox = 0;
         break;
+    }
+
+    if (is_md3 && !but->active) {
+      const int joined_corners = (~roundbox) & CNR_ALL;
+      roundbox |= (joined_corners << 8);
     }
   }
 
@@ -5767,6 +6079,7 @@ void draw_button(const bContext *C, ARegion *region, uiStyle *style, Button *but
 {
   const bTheme *btheme = theme::theme_get();
   const ThemeUI *tui = &btheme->tui;
+  const ScopedMD3ButtonRipple md3_ripple_scope(region, but, rect, tui->ui_style == UI_STYLE_MD3);
   const uiFontStyle *fstyle = &style->widget;
   WidgetType *wt = nullptr;
 

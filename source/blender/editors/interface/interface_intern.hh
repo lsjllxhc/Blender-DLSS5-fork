@@ -1451,7 +1451,8 @@ struct WidgetBaseParameters {
    * Initialize value to 1.0f if you don't want discard. */
   float alpha_discard;
   float tria_type;
-  float _pad[3];
+  float ripple_center[2];
+  float ripple_param;
 };
 
 enum {
@@ -1472,6 +1473,80 @@ gpu::Batch *batch_roundbox_shadow_get();
 void draw_menu_back(uiStyle *style, Block *block, const rcti *rect);
 void draw_popover_back(ARegion *region, uiStyle *style, Block *block, const rcti *rect);
 void draw_pie_center(Block *block);
+
+inline bool ui_md3_button_supports_ripple(const Button *but)
+{
+  if (but == nullptr || but->block == nullptr || but->editstr != nullptr) {
+    return false;
+  }
+  if (but->flag & (BUT_DISABLED | UI_HIDDEN)) {
+    return false;
+  }
+  return ELEM(but->type,
+              ButtonType::But,
+              ButtonType::ButToggle,
+              ButtonType::Toggle,
+              ButtonType::ToggleN,
+              ButtonType::Checkbox,
+              ButtonType::CheckboxN,
+              ButtonType::Row,
+              ButtonType::Tab,
+              ButtonType::Menu,
+              ButtonType::Block,
+              ButtonType::Popover,
+              ButtonType::Pulldown,
+              ButtonType::ButMenu,
+              ButtonType::ListRow,
+              ButtonType::ViewItem) ||
+         ELEM(but->type,
+              ButtonType::Num,
+              ButtonType::NumSlider,
+              ButtonType::Decorator,
+              ButtonType::Color);
+}
+
+inline uint64_t ui_md3_button_ripple_id(const Button *but)
+{
+  if (!ui_md3_button_supports_ripple(but)) {
+    return 0;
+  }
+  uint64_t h = 14695981039346656037ULL;
+  auto mix_u64 = [&](uint64_t v) {
+    h ^= v;
+    h *= 1099511628211ULL;
+  };
+  auto mix_str = [&](const std::string &s) {
+    for (unsigned char c : s) {
+      h ^= uint64_t(c);
+      h *= 1099511628211ULL;
+    }
+    mix_u64(0xFFULL);
+  };
+
+  mix_str(but->block->name);
+  mix_u64(uint64_t(but->type));
+  if (but->rnaprop != nullptr) {
+    mix_u64(uint64_t(uintptr_t(but->rnapoin.data)));
+    mix_u64(uint64_t(uintptr_t(but->rnaprop)));
+    mix_u64(uint64_t(uint32_t(but->rnaindex)));
+  }
+  else if (but->optype != nullptr) {
+    mix_u64(uint64_t(uintptr_t(but->optype)));
+    mix_u64(uint64_t(uint32_t(but->retval)));
+    mix_str(but->str);
+  }
+  else {
+    mix_u64(uint64_t(uintptr_t(but->poin)));
+    mix_u64(uint64_t(uint8_t(but->bitnr)));
+    mix_u64(uint64_t(uintptr_t(but->menu_create_func)));
+    mix_u64(uint64_t(uintptr_t(but->block_create_func)));
+    mix_u64(uint64_t(uintptr_t(but->func)));
+    mix_u64(uint64_t(uintptr_t(but->func_arg1)));
+    mix_u64(uint64_t(uint32_t(but->retval)));
+    mix_str(but->str);
+  }
+  return (h != 0) ? h : 1ULL;
+}
 const uiWidgetColors *tooltip_get_theme();
 
 void draw_widget_menu_back_color(const rcti *rect, bool use_shadow, const float color[4]);

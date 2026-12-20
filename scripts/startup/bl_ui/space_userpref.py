@@ -1143,6 +1143,11 @@ class USERPREF_PT_theme(ThemePanel, Panel):
         row.operator("preferences.theme_install", text="Install...", icon='IMPORT')
         row.operator("preferences.reset_default_theme", text="Reset", icon='LOOP_BACK')
 
+        sub = layout.row()
+        sub.use_property_split = True
+        sub.use_property_decorate = False
+        sub.prop(context.preferences.themes[0].user_interface, "ui_style", expand=True)
+
 
 class USERPREF_PT_theme_user_interface(ThemePanel, CenterAlignMixIn, Panel):
     bl_label = "User Interface"

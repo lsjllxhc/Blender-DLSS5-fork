@@ -1609,7 +1609,7 @@ static bool wm_draw_update_test_window(Main *bmain, bContext *C, wmWindow *win)
   ViewLayer *view_layer = WM_window_get_active_view_layer(win);
   Depsgraph *depsgraph = BKE_scene_ensure_depsgraph(bmain, scene, view_layer);
   bScreen *screen = WM_window_get_active_screen(win);
-  bool do_draw = false;
+  bool do_draw = ED_screen_md3_ripples_tag_redraw(win, screen);
 
   for (ARegion &region : screen->regionbase) {
     if (region.runtime->do_draw_paintcursor) {
@@ -1787,6 +1787,7 @@ void wm_draw_region_clear(wmWindow *win, ARegion * /*region*/)
 
 void WM_draw_region_free(ARegion *region)
 {
+  ED_region_md3_ripple_clear(region);
   wm_draw_region_buffer_free(region);
 }
 

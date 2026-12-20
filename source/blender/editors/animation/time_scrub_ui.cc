@@ -25,6 +25,7 @@
 #include "UI_view2d.hh"
 
 #include "DNA_scene_types.h"
+#include "DNA_userdef_types.h"
 
 #include "BLI_math_base_c.hh"
 #include "BLI_rect.hh"
@@ -194,6 +195,21 @@ static void draw_playhead_box(const float region_x,
   const uiFontStyle *fstyle = UI_FSTYLE_WIDGET;
   uchar text_color[4];
   ui::theme::get_color_4ubv(TH_TEXT_HI, text_color);
+  const bTheme *btheme = ui::theme::theme_get();
+  if (btheme != nullptr && btheme->tui.ui_style == UI_STYLE_MD3) {
+    /* Material Design 3: pick on-primary text by playhead luminance so the frame number stays
+     * readable on both light (dark themes) and dark (light themes) playhead colors. */
+    const float luma = 0.2126f * fg_color[0] + 0.7152f * fg_color[1] + 0.0722f * fg_color[2];
+    if (luma > 0.45f) {
+      text_color[0] = 24;
+      text_color[1] = 18;
+      text_color[2] = 36;
+    }
+    else {
+      text_color[0] = text_color[1] = text_color[2] = 255;
+    }
+    text_color[3] = 255;
+  }
   const int y = BLI_rcti_cent_y(scrub_region_rect) - int(fstyle->points * UI_SCALE_FAC * 0.38f);
   ui::fontstyle_draw_simple(
       fstyle, region_x - (dimensions.text_width / 2.0f), y, frame_str, text_color);

@@ -2417,6 +2417,28 @@ static void rna_def_userdef_theme_ui(BlenderRNA *brna)
   RNA_def_property_ui_text(prop, "Text Cursor", "Color of the text insertion cursor (caret)");
   RNA_def_property_update(prop, 0, "rna_userdef_theme_update");
 
+  static const EnumPropertyItem ui_style_items[] = {
+      {UI_STYLE_CLASSIC,
+       "CLASSIC",
+       0,
+       "Classic",
+       "Standard Blender widget geometry and interaction"},
+      {UI_STYLE_MD3,
+       "MD3",
+       0,
+       "Material Design 3",
+       "Material You pill switches, connected segmented groups, tonal cards, and click ripples"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  prop = RNA_def_property(srna, "ui_style", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "ui_style");
+  RNA_def_property_enum_items(prop, ui_style_items);
+  RNA_def_property_enum_default(prop, UI_STYLE_CLASSIC);
+  RNA_def_property_ui_text(
+      prop, "Widget Style", "Widget geometry, panel cards, and interaction animation style");
+  RNA_def_property_update(prop, 0, "rna_userdef_theme_update");
+
   prop = RNA_def_property(srna, "panel_roundness", PROP_FLOAT, PROP_FACTOR);
   RNA_def_property_ui_text(
       prop, "Panel Roundness", "Roundness of the corners of panels and sub-panels");

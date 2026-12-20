@@ -7,6 +7,8 @@
  */
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 
@@ -21,6 +23,7 @@
 #include "BLI_string.hh"
 #include "BLI_string_utf8.hh"
 #include "BLI_string_utils.hh"
+#include "BLI_time.hh"
 #include "BLI_utildefines.hh"
 
 #include "BKE_context.hh"
@@ -734,6 +737,184 @@ void ED_region_tag_redraw_no_rebuild(ARegion *region)
     region->runtime->do_ime = true;
     region->runtime->drawrct = rcti{};
   }
+}
+
+namespace {
+
+struct MD3RippleSlot {
+  uintptr_t region_ptr = 0;
+  uint64_t but_identity = 0;
+  rcti rect = {0, 0, 0, 0};
+  float click_xy[2] = {0.0f, 0.0f};
+  double start_time = 0.0;
+  bool active = false;
+};
+
+constexpr int kMD3RippleMaxSlots = 8;
+constexpr double kMD3RippleDurationSec = 0.38;
+MD3RippleSlot g_md3_ripple_slots[kMD3RippleMaxSlots];
+int g_md3_ripple_write_idx = 0;
+
+}  // namespace
+
+void ED_region_md3_ripple_clear(const ARegion *region)
+{
+  if (region == nullptr) {
+    return;
+  }
+  const uintptr_t target_ptr = uintptr_t(region);
+  for (MD3RippleSlot &slot : g_md3_ripple_slots) {
+    if (slot.active && slot.region_ptr == target_ptr) {
+      slot.active = false;
+    }
+  }
+}
+
+void ED_region_md3_ripple_trigger(const ARegion *region,
+                                  const uint64_t but_identity,
+                                  const rcti &but_pixel_rect,
+                                  const int click_region_xy[2])
+{
+  if (region == nullptr || but_identity == 0 || BLI_rcti_size_x(&but_pixel_rect) <= 0 ||
+      BLI_rcti_size_y(&but_pixel_rect) <= 0)
+  {
+    return;
+  }
+
+  MD3RippleSlot &slot = g_md3_ripple_slots[g_md3_ripple_write_idx];
+  g_md3_ripple_write_idx = (g_md3_ripple_write_idx + 1) % kMD3RippleMaxSlots;
+
+  slot.region_ptr = uintptr_t(region);
+  slot.but_identity = but_identity;
+  slot.rect = but_pixel_rect;
+  slot.click_xy[0] = float(
+      std::clamp(click_region_xy[0], but_pixel_rect.xmin, but_pixel_rect.xmax));
+  slot.click_xy[1] = float(
+      std::clamp(click_region_xy[1], but_pixel_rect.ymin, but_pixel_rect.ymax));
+  slot.start_time = BLI_time_now_seconds();
+  slot.active = true;
+}
+
+bool ED_region_md3_ripple_eval(const ARegion *region,
+                               const uint64_t but_identity,
+                               const rcti &but_pixel_rect,
+                               float r_click_region_xy[2],
+                               float *r_abs_ripple_param)
+{
+  if (region == nullptr || but_identity == 0) {
+    return false;
+  }
+
+  const uintptr_t target_ptr = uintptr_t(region);
+  const double now = BLI_time_now_seconds();
+  const MD3RippleSlot *best_slot = nullptr;
+
+  for (const MD3RippleSlot &slot : g_md3_ripple_slots) {
+    if (!slot.active || slot.region_ptr != target_ptr || slot.but_identity != but_identity) {
+      continue;
+    }
+    const double elapsed = now - slot.start_time;
+    if (elapsed < 0.0 || elapsed >= kMD3RippleDurationSec) {
+      continue;
+    }
+    if (std::abs(slot.rect.xmin - but_pixel_rect.xmin) <= 3 &&
+        std::abs(slot.rect.ymin - but_pixel_rect.ymin) <= 3 &&
+        std::abs(slot.rect.xmax - but_pixel_rect.xmax) <= 6 &&
+        std::abs(slot.rect.ymax - but_pixel_rect.ymax) <= 3)
+    {
+      if (best_slot == nullptr || slot.start_time > best_slot->start_time) {
+        best_slot = &slot;
+      }
+    }
+  }
+
+  if (best_slot == nullptr) {
+    return false;
+  }
+
+  const float t = std::clamp(float((now - best_slot->start_time) / kMD3RippleDurationSec),
+                             0.0f,
+                             0.999f);
+  const float dx = std::max(std::abs(best_slot->click_xy[0] - float(but_pixel_rect.xmin)),
+                            std::abs(float(but_pixel_rect.xmax) - best_slot->click_xy[0]));
+  const float dy = std::max(std::abs(best_slot->click_xy[1] - float(but_pixel_rect.ymin)),
+                            std::abs(float(but_pixel_rect.ymax) - best_slot->click_xy[1]));
+  const float max_dist = std::hypot(dx, dy) + 6.0f;
+
+  const float ease = 1.0f - std::pow(1.0f - t, 2.6f);
+  const float radius_px = std::max(1.0f, std::floor(4.0f + std::max(0.0f, max_dist - 4.0f) * ease));
+  const float fade = (t < 0.12f) ? (t / 0.12f) : std::pow(1.0f - (t - 0.12f) / 0.88f, 1.35f);
+  const float alpha = std::clamp(0.22f * fade, 0.002f, 0.95f);
+
+  r_click_region_xy[0] = best_slot->click_xy[0];
+  r_click_region_xy[1] = best_slot->click_xy[1];
+  *r_abs_ripple_param = radius_px + alpha;
+  return true;
+}
+
+bool ED_screen_md3_ripples_tag_redraw(wmWindow *win, bScreen *screen)
+{
+  if (win == nullptr || screen == nullptr) {
+    return false;
+  }
+
+  bool any_slot_active = false;
+  for (const MD3RippleSlot &slot : g_md3_ripple_slots) {
+    if (slot.active) {
+      any_slot_active = true;
+      break;
+    }
+  }
+  if (!any_slot_active) {
+    return false;
+  }
+
+  const double now = BLI_time_now_seconds();
+  bool tagged_any = false;
+
+  auto tag_matching_region = [&](ARegion &region, const uintptr_t ptr) {
+    if (uintptr_t(&region) == ptr && region.runtime && region.runtime->visible) {
+      ED_region_tag_redraw_no_rebuild(&region);
+      tagged_any = true;
+      return true;
+    }
+    return false;
+  };
+
+  for (MD3RippleSlot &slot : g_md3_ripple_slots) {
+    if (!slot.active) {
+      continue;
+    }
+    const double elapsed = now - slot.start_time;
+    const bool expired = (elapsed < 0.0 || elapsed >= kMD3RippleDurationSec);
+
+    bool matched_in_window = false;
+    for (ARegion &region : screen->regionbase) {
+      if (tag_matching_region(region, slot.region_ptr)) {
+        matched_in_window = true;
+        break;
+      }
+    }
+    if (!matched_in_window) {
+      ED_screen_areas_iter (win, screen, area) {
+        for (ARegion &region : area->regionbase) {
+          if (tag_matching_region(region, slot.region_ptr)) {
+            matched_in_window = true;
+            break;
+          }
+        }
+        if (matched_in_window) {
+          break;
+        }
+      }
+    }
+
+    if (expired) {
+      slot.active = false;
+    }
+  }
+
+  return tagged_any;
 }
 
 void ED_region_tag_refresh_ui(ARegion *region)

@@ -272,7 +272,9 @@ typedef struct ThemeUI {
   unsigned char icon_folder[4];
   /** Auto Keying indicator. */
   unsigned char icon_autokey[4];
-  char _pad3[4];
+  /** UI widget rendering style (#UI_STYLE_CLASSIC / #UI_STYLE_MD3). */
+  char ui_style;
+  char _pad3[3];
   /** Intensity of the border icons. >0 will render an border around themed
    * icons. */
   float icon_border_intensity;
@@ -287,6 +289,12 @@ typedef struct ThemeUI {
   unsigned char panel_active[4];
 
 } ThemeUI;
+
+/** #ThemeUI.ui_style */
+enum {
+  UI_STYLE_CLASSIC = 0,
+  UI_STYLE_MD3 = 1,
+};
 
 /* try to put them all in one, if needed a special struct can be created as well
  * for example later on, when we introduce wire colors for ob types or so...

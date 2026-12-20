@@ -831,6 +831,19 @@ bool ED_region_contains_xy(const ARegion *region, const int event_xy[2]);
  */
 ARegion *ED_area_find_region_xy_visual(const ScrArea *area, int regiontype, const int event_xy[2]);
 
+/* Material Design 3 widget click ripple animation (`area.cc`). */
+void ED_region_md3_ripple_trigger(const ARegion *region,
+                                  uint64_t but_identity,
+                                  const rcti &but_pixel_rect,
+                                  const int click_region_xy[2]);
+bool ED_region_md3_ripple_eval(const ARegion *region,
+                               uint64_t but_identity,
+                               const rcti &but_pixel_rect,
+                               float r_click_region_xy[2],
+                               float *r_abs_ripple_param);
+void ED_region_md3_ripple_clear(const ARegion *region);
+bool ED_screen_md3_ripples_tag_redraw(wmWindow *win, bScreen *screen);
+
 /* `interface_region_hud.cc` */
 
 namespace ui {

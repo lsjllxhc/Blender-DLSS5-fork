@@ -23,6 +23,8 @@
   - **3D 视口**：`视图叠加层 (Viewport Overlays)` → `文本 (Text)` → `DLSS 5`
   - **图像编辑器（F12 渲染结果 / 预览器）**：`叠加层 (Overlays)` → `图像 (Image)` → `DLSS 5`
   - **合成器节点编辑器（背景预览 Backdrop）**：`叠加层 (Overlays)` → `DLSS 5`
+- **原生 C++ 双模 Material Design 3 界面引擎（默认原版 Classic + 内置 4 套深浅色主题）**
+  在不改动任何 Blender 原生图标、且**默认保持官方 `Blender Dark`（`Classic`）外观与交互**的前提下，新增二进制兼容的 `ui_style = MD3` 渲染管线。在 **`编辑 → 偏好设置 → 主题`** 中选择 **`MD Dark` / `MD Light`**（暖琥珀）或 **`Hajimi MD Dark` / `Hajimi MD Light`**（紫罗兰），或手动切换 **`控件样式：Classic / Material Design 3`**，即可一键启用胶囊拨动开关、Expressive 软内角分段按钮组、带竖向滑块手柄的胶囊滑动条、一体化四圆角面板与节点内嵌子卡片、时间轴播放头亮度自适应文字，以及 60fps 零闲置开销的 GPU SDF 点击水波纹。
 - **满血官方级硬件加速**
   完整启用 Cycles `CUDA`、`OptiX 8.0`、`DLSS Ray Reconstruction`、`HIP / HIP-RT`、`Intel oneAPI`、`Embree GPU`、`OpenImageDenoise`、`TBB Malloc Proxy` 与 `Vulkan` 后端。
 
@@ -72,6 +74,11 @@
   - [`source/blender/makesdna/DNA_view3d_types.h`](source/blender/makesdna/DNA_view3d_types.h)、[`source/blender/makesdna/DNA_space_enums.h`](source/blender/makesdna/DNA_space_enums.h)、[`source/blender/makesrna/intern/rna_space.cc`](source/blender/makesrna/intern/rna_space.cc)
   - [`source/blender/editors/util/ed_draw.cc`](source/blender/editors/util/ed_draw.cc)、[`source/blender/editors/space_view3d/view3d_draw.cc`](source/blender/editors/space_view3d/view3d_draw.cc)、[`source/blender/editors/space_image/space_image.cc`](source/blender/editors/space_image/space_image.cc)、[`source/blender/editors/space_node/node_draw.cc`](source/blender/editors/space_node/node_draw.cc)
   - [`scripts/startup/bl_ui/node_add_menu_compositor.py`](scripts/startup/bl_ui/node_add_menu_compositor.py)、[`scripts/startup/bl_ui/space_userpref.py`](scripts/startup/bl_ui/space_userpref.py)、[`scripts/startup/bl_ui/space_view3d.py`](scripts/startup/bl_ui/space_view3d.py)、[`scripts/startup/bl_ui/space_image.py`](scripts/startup/bl_ui/space_image.py)、[`scripts/startup/bl_ui/space_node.py`](scripts/startup/bl_ui/space_node.py)
+- **原生双模 Material Design 3 界面引擎与内置主题（`v5.3.1-r4`）**
+  - [`source/blender/makesdna/DNA_theme_types.h`](source/blender/makesdna/DNA_theme_types.h)、[`source/blender/makesrna/intern/rna_userdef.cc`](source/blender/makesrna/intern/rna_userdef.cc)、[`scripts/startup/bl_ui/space_userpref.py`](scripts/startup/bl_ui/space_userpref.py)（复用 `_pad3` 填充字节新增 `ThemeUI.ui_style`，默认 `UI_STYLE_CLASSIC`，100% 兼容 `.blend` 文件）
+  - [`source/blender/gpu/shaders/gpu_shader_widget_base.bsl.hh`](source/blender/gpu/shaders/gpu_shader_widget_base.bsl.hh)、[`source/blender/editors/interface/interface_intern.hh`](source/blender/editors/interface/interface_intern.hh)、[`source/blender/editors/interface/interface_draw.cc`](source/blender/editors/interface/interface_draw.cc)、[`source/blender/editors/interface/interface_widgets.cc`](source/blender/editors/interface/interface_widgets.cc)、[`source/blender/editors/interface/interface_panel.cc`](source/blender/editors/interface/interface_panel.cc)、[`source/blender/editors/animation/time_scrub_ui.cc`](source/blender/editors/animation/time_scrub_ui.cc)、[`source/blender/editors/space_node/node_draw.cc`](source/blender/editors/space_node/node_draw.cc)
+  - [`source/blender/editors/include/ED_screen.hh`](source/blender/editors/include/ED_screen.hh)、[`source/blender/editors/screen/area.cc`](source/blender/editors/screen/area.cc)、[`source/blender/editors/screen/screen_edit.cc`](source/blender/editors/screen/screen_edit.cc)、[`source/blender/editors/interface/interface_handlers.cc`](source/blender/editors/interface/interface_handlers.cc)、[`source/blender/windowmanager/intern/wm_draw.cc`](source/blender/windowmanager/intern/wm_draw.cc)（64 位按钮唯一身份哈希绑定的 SDF 点击水波纹与弹窗销毁即时清理）
+  - [`scripts/presets/interface_theme/`](scripts/presets/interface_theme/)：`MD_Dark.xml`、`MD_Light.xml`、`Hajimi_MD_Dark.xml`、`Hajimi_MD_Light.xml`
 
 ---
 

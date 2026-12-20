@@ -21,6 +21,7 @@ struct VertOut {
   [[flat]] float4 border_color;
   [[flat]] float4 emboss_color;
   [[flat]] float4 out_round_corners;
+  [[flat]] float4 ripple_data;
   [[no_perspective]] float but_co;
   [[no_perspective]] float2 uv_interp;
   [[no_perspective]] float4 inner_color;
@@ -54,9 +55,9 @@ struct [[host_shared]] Widget {
   float alpha_discard;
 
   float tria_type;
-  float _pad0;
-  float _pad1;
-  float _pad2;
+  float ripple_cx;
+  float ripple_cy;
+  float ripple_param;
 
   /* We encode alpha check and discard factor together. */
   bool do_alpha_check() const
@@ -114,6 +115,17 @@ struct [[host_shared]] Widget {
     /* We need premultiplied color for transparency. */
     v_out.border_color = color_edge * float4(color_edge.aaa, 1.0f);
     v_out.emboss_color = color_emboss * float4(color_emboss.aaa, 1.0f);
+
+    if (ripple_param != 0.0f) {
+      float rp = abs(ripple_param);
+      float r_rad = floor(rp);
+      float r_alpha = rp - r_rad;
+      float r_sign = (ripple_param > 0.0f) ? 1.0f : -1.0f;
+      v_out.ripple_data = float4(ripple_cx, ripple_cy, r_rad, r_alpha * r_sign);
+    }
+    else {
+      v_out.ripple_data = float4(0.0f);
+    }
   }
 
   void do_tria(int vert_id, float2 &pos, VertOut &v_out)
@@ -220,6 +232,7 @@ struct [[host_shared]] Widget {
     v_out.line_width = 0.0f;
     v_out.border_color = float4(0.0f);
     v_out.emboss_color = float4(0.0f);
+    v_out.ripple_data = float4(0.0f);
 
     v_out.but_co = -2.0f;
   }
@@ -371,8 +384,21 @@ struct FragOut {
     frag_out.color.a = 1.0f;
   }
   else {
+    float4 base_inner = v_out.inner_color;
+    if (v_out.ripple_data.z > 0.0f) {
+      float dist = length(uv - v_out.ripple_data.xy);
+      float disk = 1.0f - smoothstep(v_out.ripple_data.z - 2.5f, v_out.ripple_data.z + 1.5f, dist);
+      float rim = smoothstep(v_out.ripple_data.z - 14.0f, v_out.ripple_data.z, dist) * disk;
+      float r_a = clamp(abs(v_out.ripple_data.w) * (0.72f * disk + 0.28f * rim), 0.0f, 1.0f);
+      float3 r_ink = (v_out.ripple_data.w >= 0.0f) ? float3(1.0f) : float3(0.0f);
+      float comp_a = r_a + base_inner.a * (1.0f - r_a);
+      if (comp_a > 1e-5f) {
+        base_inner.rgb = (r_ink * r_a + base_inner.rgb * base_inner.a * (1.0f - r_a)) / comp_a;
+      }
+      base_inner.a = comp_a;
+    }
     /* Pre-multiply here. */
-    frag_out.color = v_out.inner_color * float4(v_out.inner_color.aaa, 1.0f);
+    frag_out.color = base_inner * float4(base_inner.aaa, 1.0f);
   }
   frag_out.color *= masks.y;
   frag_out.color += masks.x * v_out.border_color;
