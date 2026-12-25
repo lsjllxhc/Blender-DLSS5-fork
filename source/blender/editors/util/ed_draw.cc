@@ -1110,13 +1110,26 @@ void ED_region_dlss5_info_text_draw(const rcti *rect,
                             stats.has_depth                       ? "depth only" :
                             stats.has_motion                      ? "motion only" :
                                                                     "no guides";
-    std::string line3 = std::string(guide_str) +
-                        (stats.gpu_compositor ? "   GPU Comp" : "   CPU Comp");
+    std::string line3 = std::string(guide_str);
+    if (stats.motion_zeroed_by_mblur) {
+      line3 += zh ? " (运动模糊已清空Vector)" : " (mblur zeroed Vector)";
+    }
+    line3 += (stats.gpu_compositor ? "   GPU Comp" : "   CPU Comp");
+    if (stats.active_streams > 1) {
+      char sbuf[32];
+      SNPRINTF_UTF8(sbuf, "   %d streams", stats.active_streams);
+      line3 += sbuf;
+    }
     if (!stats.adapter_name.empty()) {
       line3 += "   ";
       line3 += stats.adapter_name;
     }
-    lines.push_back({line3, {0.92f, 0.92f, 0.92f, 0.82f}});
+    if (stats.motion_zeroed_by_mblur) {
+      lines.push_back({line3, {1.0f, 0.78f, 0.35f, 0.95f}});
+    }
+    else {
+      lines.push_back({line3, {0.92f, 0.92f, 0.92f, 0.82f}});
+    }
   }
 
   BLF_set_default();

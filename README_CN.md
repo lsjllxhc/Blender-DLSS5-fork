@@ -14,8 +14,10 @@
   本仓库与构建产物**不包含** `nvngx_dlssnr.dll`。节点自身界面保持纯净无路径框；在 **`编辑 → 偏好设置 → 系统 → NVIDIA DLSS 5`**（或 `文件路径 → 渲染`）中选择一次 `nvngx_dlssnr.dll` 即可跨会话、跨工程自动持久记忆。未指定或找不到 DLL 时，节点与视图右下角叠层均会明确提示 **`无 DLSS`**。
 - **运行时模型热切换（NGX Feature 实时重建）**
   在同分辨率下切换 `Preset`（如 `Original (Honest Tench)` 与 `Optimized (FP8)`）或 `Style`（`Standard` / `Natural` / `Cinematic`）时，桥接层会自动同步 GPU 并释放重建 NGX Feature，立即生效无需重启。
-- **多流显存独立隔离与正式渲染防抢占保护**
-  桥接层按流（最终渲染流与 3D 视口流）各自独立管理 D3D12 纹理与上传/回读缓冲，彻底消除视口与渲染切换时的显存销毁重建抖动；在执行 `F12` / `Ctrl + F12` 正式渲染期间，3D 视口实时合成器流会自动让出 GPU 与桥接锁，降低动画渲染冲突风险。
+- **逐节点独立 DLSS 5 Stream 流隔离与显存自动回收（`v5.3.1-r5`）**
+  每个 DLSS 5 节点实例（同合成树多节点并发/串联、同一节点组多次实例化、多场景、立体多视图以及视口/正式渲染）均按 `(视口/渲染, Scene UID, 节点 ID, ComputeContextHash, 多视图名)` 分配独立 `stream_id`、D3D12 缓冲、NGX Feature 句柄（`{stream, pass}`）与时域历史状态，彻底杜绝多开串画面与每帧 Feature 重建震荡；已关闭场景的流显存自动回收，并带 LRU 上限保护（渲染流 16 / 视口流 8）及正式渲染期间的视口自动避让。
+- **FP32/FP16 全路径 `NaN`/`Inf` 防穿透与运动模糊空矢量告警（`v5.3.1-r5`）**
+  在 Full FP32 与 Half FP16 输出全路径（含 `Preserve HDR`、`Mask=0` 直通与 Alpha）彻底净化上游偶发的 `NaN`/`±Inf` 坏像素并完整保留有效 `> 1.0` HDR 高光，防止下游 `Glare (Bloom)` 爆发整帧全黑/全白；同步加固 Vulkan `VKTexturePool` 别名贴图屏障初始化（`stamp = 1`），并在渲染开启 `运动模糊` 导致 Blender 清空 `Vector` 通道时，于节点界面与右下角 HUD 即时发出提醒。
 - **全套微调参数与遮罩支持**
   支持标量或图像级 `Mask` 混合遮罩、`Depth` 深度引导、`Motion` 运动矢量引导、`0 ~ 2` 扩展强度滑块、时域历史与切镜检测（`Temporal` 面板）以及高动态范围与色度保护（`Advanced` 面板）。
 - **原生右下角实时性能详情叠层（Overlay HUD）**
@@ -37,7 +39,9 @@
 3. 将渲染层的 `图像 (Image)` 接入 `DLSS 5` 的 `Image` 输入口，输出口接往 `眩光 (Glare)` 或 `组输出 / 合成输出`：
    - **推荐（显著提升空间准确度与动画时域稳定性）**：在视图层属性中开启 **Z (深度)** 与 **矢量 (Vector)** 通道，并分别连入 `DLSS 5` 节点的 `Depth` 与 `Motion` 输入口。
 4. **开启 3D 视口实时预览**：在 3D 视口右上角着色下拉面板中，将 **合成器 (Compositor)** 设为 **`始终 (Always)`** 或 **`摄像机 (Camera)`**；如需监控实时帧率与推理耗时，请在 **视图叠加层 → 文本** 中勾选 **`DLSS 5`**。
-5. **EEVEE 长动画渲染建议（`Ctrl + F12`）**：虽然程序已内置多流显存隔离与正式渲染期自动暂停视口 DLSS 5 保护，但为了避免 Blender EEVEE 自身在前台视口重绘时出现偶发灯光/阴影丢帧，建议渲染长动画前勾选顶部菜单的 **`渲染 → 锁定界面 (Lock Interface)`**。
+5. **EEVEE 长动画渲染建议（`Ctrl + F12`）**：
+   - **连接 `Vector` 通道时请关闭渲染设置中的 `运动模糊 (Motion Blur)`**：Blender 开启运动模糊后会静默清空 `Vector` 通道，导致 DLSS 5 时域推理出现灯光/边缘闪烁（触发时节点与右下角 HUD 均会提醒）。如需动感模糊，建议改在 `DLSS 5` 节点之后串联合成器 **`矢量模糊 (Vector Blur)`** 节点。
+   - 程序已内置逐节点独立流隔离、FP32 `NaN`/`Inf` 防穿透与正式渲染期视口自动避让保护；为了避免 Blender EEVEE 自身在前台视口重绘时出现偶发干扰，建议渲染长动画前同时勾选顶部菜单的 **`渲染 → 锁定界面 (Lock Interface)`**。
 
 ---
 
@@ -65,10 +69,12 @@
 ## 架构与核心源码变更
 
 - [`intern/dlss5_bridge/`](intern/dlss5_bridge/)
-  - `include/dlss5_bridge.h` & `intern/dlss5_bridge.cpp`：独立编译为 `blendlss5_nvngx.dll`，封装 D3D12 按流独立纹理缓冲管理、基于 Windows 并发运行时线程池的并行上传/回读分块拷贝与 NGX `Feature 18` 调用，支持多流隔离及 `Preset` / `Style` 热重建。
-  - `include/dlss5_runtime.hh` & `intern/dlss5_runtime.cc`：静态库 `bf_intern_dlss5_runtime`，负责线程安全动态加载桥接 DLL、规范化并持久化保存用户 `nvngx_dlssnr.dll` 路径，以及无锁争用的实时性能统计快照。
+  - `include/dlss5_bridge.h` & `intern/dlss5_bridge.cpp`：独立编译为 `blendlss5_nvngx.dll`，封装 D3D12 按流独立纹理缓冲管理、基于 Windows 并发运行时线程池的并行上传/回读分块拷贝与 NGX `Feature 18` 调用，支持 `{stream, pass}` 任意多流隔离及 `Preset` / `Style` 热重建。
+  - `include/dlss5_runtime.hh` & `intern/dlss5_runtime.cc`：静态库 `bf_intern_dlss5_runtime`，负责线程安全动态加载桥接 DLL、规范化并持久化保存用户 `nvngx_dlssnr.dll` 路径，以及无锁争用的实时性能统计快照（含活跃流数量与运动模糊空矢量状态）。
 - [`source/blender/nodes/composite/nodes/node_composite_dlss5.cc`](source/blender/nodes/composite/nodes/node_composite_dlss5.cc)
-  原生 `CompositorNodeDLSS5` 节点声明、正式渲染期间视口流自动避让、多线程条带化 OCIO 线性/显示空间往返转换（含遮罩/未变化像素逆变换快速跳过）、按流持久化缓冲池复用、原生 FP16/FP32 GPU 纹理直读直写、深度与运动矢量融合转换及 HDR 高光/色度保护。
+  原生 `CompositorNodeDLSS5` 节点声明、逐节点独立 `StreamManager`（按视口/渲染、Scene UID、节点 ID、`ComputeContextHash` 与视图名隔离，含关闭场景自动清理与 LRU 显存回收）、零开销 `Motion Blur` 空矢量检测、FP32/FP16 全路径 `NaN`/`Inf` 防穿透净化、正式渲染期间视口流自动避让、多线程条带化 OCIO 线性/显示空间往返转换、按类持久化缓冲池复用、原生 FP16/FP32 GPU 纹理直读直写、深度/运动矢量融合转换及 HDR 高光/色度保护。
+- [`source/blender/gpu/vulkan/render_graph/vk_resource_state_tracker.cc`](source/blender/gpu/vulkan/render_graph/vk_resource_state_tracker.cc)
+  在 `add_aliased_image` 中将别名贴图初始 `stamp` 设为 `1`，防止 `VKScheduler` 将初始传输前移越过前一个别名资源的同步屏障。
 - **DNA / RNA / 偏好设置 / 菜单与视图叠层（Overlay HUD）**
   - [`source/blender/blenkernel/BKE_node_legacy_types.hh`](source/blender/blenkernel/BKE_node_legacy_types.hh)、[`source/blender/makesdna/DNA_node_types.h`](source/blender/makesdna/DNA_node_types.h)、[`source/blender/makesrna/intern/rna_nodetree.cc`](source/blender/makesrna/intern/rna_nodetree.cc)、[`source/blender/makesrna/intern/rna_userdef.cc`](source/blender/makesrna/intern/rna_userdef.cc)
   - [`source/blender/makesdna/DNA_view3d_types.h`](source/blender/makesdna/DNA_view3d_types.h)、[`source/blender/makesdna/DNA_space_enums.h`](source/blender/makesdna/DNA_space_enums.h)、[`source/blender/makesrna/intern/rna_space.cc`](source/blender/makesrna/intern/rna_space.cc)

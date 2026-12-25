@@ -219,7 +219,8 @@ struct Targets {
 std::map<int, Targets> g_targets;    // key = stream
 
 struct Feature { NgxHandle* handle = nullptr; int w = 0, h = 0, preset = -1, style = -1; };
-std::map<int, Feature> g_features;   // key = stream * 64 + pass
+using FeatureKey = std::pair<int32_t, int32_t>;   // {stream, pass}
+std::map<FeatureKey, Feature> g_features;
 
 void log(const char* fmt, ...)
 {
@@ -508,7 +509,7 @@ bool ensure_feature(int stream, int pass, int w, int h, const DLSS5B_Settings& s
 {
     const int req_preset = std::max(0, s.preset);
     const int req_style = std::clamp(s.style, 0, 2);
-    Feature& f = g_features[stream * 64 + pass];
+    Feature& f = g_features[{stream, pass}];
     if (f.handle && f.w == w && f.h == h && f.preset == req_preset && f.style == req_style) return true;
     if (f.handle) { wait_gpu(); release_feature(f); }
 
@@ -715,7 +716,7 @@ DLSS5B_API int32_t dlss5b_process(const DLSS5B_Frame* f, const DLSS5B_Settings* 
         P_SetF(&g_params, "DLSS.Exposure.Scale", 1.0f);
         set_tuning(*s);
 
-        Feature& feat = g_features[f->stream * 64 + p];
+        Feature& feat = g_features[{f->stream, p}];
         NgxResult r = call_evaluate(feat.handle);
         if (ngx_failed(r)) {
             g_cmd->Close();
@@ -760,14 +761,23 @@ DLSS5B_API void dlss5b_release_stream(int32_t stream)
 {
     if (!g_dev) return;
     wait_gpu();
+    bool released_any = false;
     for (auto it = g_features.begin(); it != g_features.end();) {
-        if (it->first / 64 == stream) { release_feature(it->second); it = g_features.erase(it); }
+        if (it->first.first == stream) {
+            release_feature(it->second);
+            it = g_features.erase(it);
+            released_any = true;
+        }
         else ++it;
     }
     auto tit = g_targets.find(stream);
     if (tit != g_targets.end()) {
         release_targets(tit->second);
         g_targets.erase(tit);
+        released_any = true;
+    }
+    if (released_any) {
+        log("release_stream stream=%d", stream);
     }
 }
 

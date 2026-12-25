@@ -9,12 +9,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <new>
+#include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
+#include "BLI_compute_context.hh"
 #include "BLI_index_range.hh"
+#include "BLI_listbase.hh"
 #include "BLI_math_base.hh"
 #include "BLI_math_half.hh"
 #include "BLI_math_vector.hh"
@@ -34,9 +39,12 @@
 #include "DNA_object_types.h"
 #include "DNA_scene_types.h"
 
+#include "BKE_context.hh"
 #include "BKE_global.hh"
 #include "BKE_main.hh"
 #include "BKE_scene.hh"
+
+#include "RNA_access.hh"
 
 #include "GPU_state.hh"
 #include "GPU_texture.hh"
@@ -276,15 +284,15 @@ static bool is_zh_ui()
   return lang != nullptr && STRPREFIX(lang, "zh");
 }
 
-static void node_draw_buttons(ui::Layout &layout, bContext * /*C*/, PointerRNA * /*ptr*/)
+static void node_draw_buttons(ui::Layout &layout, bContext *C, PointerRNA *ptr)
 {
+  const bool zh = is_zh_ui();
   if (!dlss5::is_platform_supported()) {
     layout.label(RPT_("Disabled. DLSS 5 requires Windows"), ICON_STATUS_ERROR);
     return;
   }
   const dlss5::DllStatus st = dlss5::check_dll_status();
   if (st != dlss5::DllStatus::Valid) {
-    const bool zh = is_zh_ui();
     if (st == dlss5::DllStatus::Empty) {
       layout.label(zh ? "无 DLSS（未在偏好设置指定 DLL）" : "No DLSS (Set DLL in Preferences)",
                    ICON_STATUS_WARNING);
@@ -294,11 +302,51 @@ static void node_draw_buttons(ui::Layout &layout, bContext * /*C*/, PointerRNA *
                    ICON_STATUS_WARNING);
     }
   }
+  if (C != nullptr && ptr != nullptr && ptr->data != nullptr) {
+    const Scene *scene = CTX_data_scene(C);
+    const bNode *node = ptr->data_as<bNode>();
+    if (scene != nullptr && node != nullptr && (scene->r.mode & R_MBLUR) != 0) {
+      for (const bNodeSocket &sock : node->inputs) {
+        if (STREQ(sock.identifier, "Motion") && sock.link != nullptr &&
+            (sock.link->flag & NODE_LINK_MUTED) == 0)
+        {
+          layout.label(zh ? "注意：开启运动模糊会清空 Vector 通道" :
+                            "Warning: Motion Blur zeroes Vector pass",
+                       ICON_STATUS_WARNING);
+          break;
+        }
+      }
+    }
+  }
 }
 
 using namespace blender::compositor;
 
 namespace {
+
+constexpr int kMaxRenderStreams = 16;
+constexpr int kMaxViewportStreams = 8;
+
+struct StreamKey {
+  uint8_t is_viewport = 0;
+  uint32_t scene_uid = 0;
+  int32_t node_id = 0;
+  uint64_t ctx_v1 = 0;
+  uint64_t ctx_v2 = 0;
+  std::string view_name;
+
+  bool operator<(const StreamKey &o) const
+  {
+    return std::tie(is_viewport, scene_uid, node_id, ctx_v1, ctx_v2, view_name) <
+           std::tie(o.is_viewport, o.scene_uid, o.node_id, o.ctx_v1, o.ctx_v2, o.view_name);
+  }
+
+  bool operator==(const StreamKey &o) const
+  {
+    return std::tie(is_viewport, scene_uid, node_id, ctx_v1, ctx_v2, view_name) ==
+           std::tie(o.is_viewport, o.scene_uid, o.node_id, o.ctx_v1, o.ctx_v2, o.view_name);
+  }
+};
 
 struct StreamHistory {
   bool valid = false;
@@ -311,15 +359,23 @@ struct StreamHistory {
   std::string dll_path;
 };
 
-struct HistoryTracker {
-  std::mutex mutex;
-  StreamHistory streams[2]; /* 0 = final/compositor render, 1 = viewport */
+struct StreamEntry {
+  int32_t stream_id = 0;
+  uint64_t last_used_seq = 0;
+  StreamHistory history;
 };
 
-HistoryTracker &history_tracker()
+struct StreamManager {
+  std::mutex mutex;
+  std::map<StreamKey, StreamEntry> entries;
+  int32_t next_stream_id = 1;
+  uint64_t use_seq = 0;
+};
+
+StreamManager &stream_manager()
 {
-  static HistoryTracker tracker;
-  return tracker;
+  static StreamManager manager;
+  return manager;
 }
 
 /* 64-byte aligned, uninitialized POD scratch buffer reused across frames to avoid
@@ -403,11 +459,36 @@ inline float sanitize_linear(const float v)
   return v;
 }
 
+inline float sanitize_finite(const float v)
+{
+  return std::isfinite(v) ? v : 0.0f;
+}
+
+inline float sanitize_finite_nonneg(const float v)
+{
+  return std::isfinite(v) ? std::max(v, 0.0f) : 0.0f;
+}
+
+inline float sanitize_alpha(const float a)
+{
+  return std::isfinite(a) ? a : 1.0f;
+}
+
+inline float sanitize_mask(const float m)
+{
+  return std::isfinite(m) ? std::clamp(m, 0.0f, 1.0f) : 0.0f;
+}
+
 inline uint8_t float_to_u8(const float v)
 {
   const float clamped = std::clamp(v * 255.0f + 0.5f, 0.0f, 255.0f);
   return static_cast<uint8_t>(clamped);
 }
+
+struct PrepReduce {
+  double luma_acc = 0.0;
+  bool motion_nonzero = false;
+};
 
 }  // namespace
 
@@ -434,7 +515,7 @@ class DLSS5Operation : public NodeOperation {
     const Result &input_mask = this->get_input("Mask");
     const bool mask_is_scalar = input_mask.is_single_value();
     const float scalar_mask =
-        mask_is_scalar ? std::clamp(input_mask.get_single_value<float>(), 0.0f, 1.0f) : 1.0f;
+        mask_is_scalar ? sanitize_mask(input_mask.get_single_value<float>()) : 1.0f;
     if (mask_is_scalar && scalar_mask <= 0.0f) {
       output_image.share_data(input_image);
       return;
@@ -442,12 +523,13 @@ class DLSS5Operation : public NodeOperation {
 
     const Domain domain = input_image.domain();
     const int2 size = domain.data_size;
-    const int stream = this->context().is_viewport() ? 1 : 0;
+    const bool is_viewport = this->context().is_viewport();
+    const int hud_slot = is_viewport ? 1 : 0;
     const bool use_gpu = this->context().use_gpu();
 
     /* Yield the GPU and bridge mutex completely to active F12 / Ctrl+F12 renders so the
      * 3D Viewport realtime compositor never contends with final animation rendering. */
-    if (stream == 1 && G.is_rendering) {
+    if (is_viewport && G.is_rendering) {
       output_image.share_data(input_image);
       return;
     }
@@ -497,7 +579,7 @@ class DLSS5Operation : public NodeOperation {
       err_stats.height = size.y;
       err_stats.gpu_compositor = use_gpu;
       err_stats.error = short_msg;
-      dlss5::record_stats(stream, err_stats);
+      dlss5::record_stats(hud_slot, err_stats);
 
       this->add_warning(nodes::NodeWarningType::Warning, node_warn);
       output_image.share_data(input_image);
@@ -558,7 +640,7 @@ class DLSS5Operation : public NodeOperation {
 
     const size_t pixel_count = static_cast<size_t>(size.x) * static_cast<size_t>(size.y);
 
-    StreamScratch &scratch = stream_scratch(stream);
+    StreamScratch &scratch = stream_scratch(hud_slot);
     std::unique_lock<std::mutex> scratch_lock(scratch.mutex);
 
     /* Fallback CPU Results are allocated only if an external GPU texture has an unusual format. */
@@ -716,11 +798,11 @@ class DLSS5Operation : public NodeOperation {
     const int w = size.x;
     const int64_t strip_grain = std::max<int64_t>(1, std::min<int64_t>(8, size.y));
 
-    const double total_luma_sum = threading::parallel_reduce(
+    const PrepReduce prep = threading::parallel_reduce(
         IndexRange(size.y),
         strip_grain,
-        0.0,
-        [&](const IndexRange y_range, double luma_acc) -> double {
+        PrepReduce{},
+        [&](const IndexRange y_range, PrepReduce acc) -> PrepReduce {
           std::vector<float> row_work(static_cast<size_t>(w) * 4);
           std::vector<float> row_src;
           if (src_color_f16 != nullptr) {
@@ -778,9 +860,9 @@ class DLSS5Operation : public NodeOperation {
                 sum_g += g8;
                 sum_b += b8;
               }
-              luma_acc += 0.2126 * static_cast<double>(sum_r) +
-                          0.7152 * static_cast<double>(sum_g) +
-                          0.0722 * static_cast<double>(sum_b);
+              acc.luma_acc += 0.2126 * static_cast<double>(sum_r) +
+                              0.7152 * static_cast<double>(sum_g) +
+                              0.0722 * static_cast<double>(sum_b);
             }
             else {
               for (int x = 0; x < w; ++x) {
@@ -825,33 +907,129 @@ class DLSS5Operation : public NodeOperation {
                 mot_in = row_mot.data();
               }
               float *mot_out = motion_ptr + row_px * 2;
+              bool row_nonzero = false;
               for (int x = 0; x < w; ++x) {
                 const float vx = mot_in[static_cast<size_t>(x) * 4 + 0];
                 const float vy = mot_in[static_cast<size_t>(x) * 4 + 1];
-                mot_out[static_cast<size_t>(x) * 2 + 0] = std::isfinite(vx) ? (vx * motion_sign) :
-                                                                              0.0f;
-                mot_out[static_cast<size_t>(x) * 2 + 1] = std::isfinite(vy) ? (-vy * motion_sign) :
-                                                                              0.0f;
+                const float mx = std::isfinite(vx) ? (vx * motion_sign) : 0.0f;
+                const float my = std::isfinite(vy) ? (-vy * motion_sign) : 0.0f;
+                mot_out[static_cast<size_t>(x) * 2 + 0] = mx;
+                mot_out[static_cast<size_t>(x) * 2 + 1] = my;
+                if (std::fabs(mx) > 1e-6f || std::fabs(my) > 1e-6f) {
+                  row_nonzero = true;
+                }
+              }
+              if (row_nonzero) {
+                acc.motion_nonzero = true;
               }
             }
           }
-          return luma_acc;
+          return acc;
         },
-        std::plus<double>());
+        [](const PrepReduce &a, const PrepReduce &b) -> PrepReduce {
+          return {a.luma_acc + b.luma_acc, a.motion_nonzero || b.motion_nonzero};
+        });
 
     const float mean_luma = need_luma ?
-                                static_cast<float>(total_luma_sum /
+                                static_cast<float>(prep.luma_acc /
                                                    (255.0 * static_cast<double>(pixel_count))) :
                                 -1.0f;
+
+    const bool mblur_enabled = (this->context().get_render_data().mode & R_MBLUR) != 0;
+    const bool motion_zeroed_by_mblur = has_motion && mblur_enabled && !prep.motion_nonzero;
+    if (motion_zeroed_by_mblur) {
+      const bool zh = is_zh_ui();
+      this->add_warning(
+          nodes::NodeWarningType::Warning,
+          zh ? "渲染设置开启了“运动模糊”，Blender 已清空 Vector（运动）通道，DLSS 5 动画时序可能出现闪烁；建议关闭运动模糊，或在合成器中使用矢量模糊替代" :
+               "Render Motion Blur is enabled, which zeroes Blender's Vector pass and may cause "
+               "DLSS 5 temporal flicker. Disable Motion Blur or use compositor Vector Blur instead");
+    }
+    const float *effective_motion_ptr = motion_zeroed_by_mblur ? nullptr : motion_ptr;
 
     const int frame = this->context().get_frame_number();
     const std::string dll_path_str(abs_dll_path);
 
+    /* Assign an isolated D3D12 + NGX temporal stream per (viewport/render, scene, node,
+     * compute context / node-group instance, stereo view). Automatically prune closed scenes
+     * and evict least-recently-used streams above the per-category cap. */
+    const uint32_t scene_uid = (scene.id.orig_id != nullptr) ? scene.id.orig_id->session_uid :
+                                                               scene.id.session_uid;
+    const ComputeContextHash ctx_hash = this->get_compute_context().hash();
+    StreamKey stream_key;
+    stream_key.is_viewport = is_viewport ? 1 : 0;
+    stream_key.scene_uid = scene_uid;
+    stream_key.node_id = this->node().identifier;
+    stream_key.ctx_v1 = ctx_hash.v1;
+    stream_key.ctx_v2 = ctx_hash.v2;
+    const StringRef view_name = this->context().get_view_name();
+    stream_key.view_name.assign(view_name.data(), static_cast<size_t>(view_name.size()));
+
+    std::set<uint32_t> live_scene_uids;
+    live_scene_uids.insert(scene_uid);
+    const Main &bmain = this->context().get_main();
+    for (const Scene &s : bmain.scenes) {
+      const uint32_t uid = (s.id.orig_id != nullptr) ? s.id.orig_id->session_uid :
+                                                       s.id.session_uid;
+      live_scene_uids.insert(uid);
+    }
+
+    int32_t stream_id = 0;
+    int32_t active_streams = 1;
     bool reset_history = true;
+    std::vector<int32_t> stale_streams;
     {
-      HistoryTracker &tracker = history_tracker();
-      std::lock_guard<std::mutex> lock(tracker.mutex);
-      const StreamHistory &h = tracker.streams[stream];
+      StreamManager &mgr = stream_manager();
+      std::lock_guard<std::mutex> lock(mgr.mutex);
+
+      for (auto it = mgr.entries.begin(); it != mgr.entries.end();) {
+        if (live_scene_uids.find(it->first.scene_uid) == live_scene_uids.end()) {
+          stale_streams.push_back(it->second.stream_id);
+          it = mgr.entries.erase(it);
+        }
+        else {
+          ++it;
+        }
+      }
+
+      StreamEntry &entry = mgr.entries[stream_key];
+      if (entry.stream_id == 0) {
+        entry.stream_id = mgr.next_stream_id++;
+        if (mgr.next_stream_id <= 0) {
+          mgr.next_stream_id = 1;
+        }
+      }
+      entry.last_used_seq = ++mgr.use_seq;
+      stream_id = entry.stream_id;
+
+      const int max_in_cat = is_viewport ? kMaxViewportStreams : kMaxRenderStreams;
+      int cat_count = 0;
+      for (const auto &kv : mgr.entries) {
+        if (kv.first.is_viewport == stream_key.is_viewport) {
+          ++cat_count;
+        }
+      }
+      while (cat_count > max_in_cat) {
+        auto victim = mgr.entries.end();
+        for (auto it = mgr.entries.begin(); it != mgr.entries.end(); ++it) {
+          if (it->first.is_viewport != stream_key.is_viewport || it->first == stream_key) {
+            continue;
+          }
+          if (victim == mgr.entries.end() || it->second.last_used_seq < victim->second.last_used_seq)
+          {
+            victim = it;
+          }
+        }
+        if (victim == mgr.entries.end()) {
+          break;
+        }
+        stale_streams.push_back(victim->second.stream_id);
+        mgr.entries.erase(victim);
+        --cat_count;
+      }
+      active_streams = std::max(cat_count, 1);
+
+      const StreamHistory &h = entry.history;
       const bool same_stream_cfg = h.valid && h.width == size.x && h.height == size.y &&
                                    h.preset == dlss_settings.preset &&
                                    h.style == dlss_settings.style && h.dll_path == dll_path_str;
@@ -859,6 +1037,10 @@ class DLSS5Operation : public NodeOperation {
       const bool scene_cut = (cut_threshold > 0.0f && h.mean_luma >= 0.0f && mean_luma >= 0.0f &&
                               std::fabs(mean_luma - h.mean_luma) > cut_threshold);
       reset_history = force_reset || !use_temporal || !consecutive || scene_cut;
+    }
+
+    for (const int32_t stale_id : stale_streams) {
+      dlss5::release_stream(stale_id);
     }
 
     const auto t_prep_done = std::chrono::steady_clock::now();
@@ -874,7 +1056,7 @@ class DLSS5Operation : public NodeOperation {
                                         depth_ptr,
                                         nullptr,
                                         w_idx == 0,
-                                        stream,
+                                        stream_id,
                                         dlss_settings,
                                         disp_out_u8);
         if (!dlss_res.ok) {
@@ -883,9 +1065,12 @@ class DLSS5Operation : public NodeOperation {
       }
       if (!dlss_res.ok) {
         {
-          HistoryTracker &tracker = history_tracker();
-          std::lock_guard<std::mutex> lock(tracker.mutex);
-          tracker.streams[stream].valid = false;
+          StreamManager &mgr = stream_manager();
+          std::lock_guard<std::mutex> lock(mgr.mutex);
+          auto it = mgr.entries.find(stream_key);
+          if (it != mgr.entries.end()) {
+            it->second.history.valid = false;
+          }
         }
         dlss5::StreamStats err_stats;
         err_stats.ok = false;
@@ -894,11 +1079,14 @@ class DLSS5Operation : public NodeOperation {
         err_stats.preset = dlss_settings.preset;
         err_stats.style = dlss_settings.style;
         err_stats.passes = dlss_settings.passes;
+        err_stats.stream_id = stream_id;
+        err_stats.active_streams = active_streams;
         err_stats.has_depth = (depth_ptr != nullptr);
-        err_stats.has_motion = (motion_ptr != nullptr);
+        err_stats.has_motion = (effective_motion_ptr != nullptr);
+        err_stats.motion_zeroed_by_mblur = motion_zeroed_by_mblur;
         err_stats.gpu_compositor = use_gpu;
         err_stats.error = dlss_res.error;
-        dlss5::record_stats(stream, err_stats);
+        dlss5::record_stats(hud_slot, err_stats);
 
         this->add_warning(nodes::NodeWarningType::Error, dlss_res.error);
         output_image.share_data(input_image);
@@ -912,18 +1100,21 @@ class DLSS5Operation : public NodeOperation {
                                     size.y,
                                     disp_in_u8,
                                     depth_ptr,
-                                    motion_ptr,
+                                    effective_motion_ptr,
                                     eval_reset,
-                                    stream,
+                                    stream_id,
                                     dlss_settings,
                                     disp_out_u8);
     const auto t_dlss_done = std::chrono::steady_clock::now();
 
     if (!dlss_res.ok) {
       {
-        HistoryTracker &tracker = history_tracker();
-        std::lock_guard<std::mutex> lock(tracker.mutex);
-        tracker.streams[stream].valid = false;
+        StreamManager &mgr = stream_manager();
+        std::lock_guard<std::mutex> lock(mgr.mutex);
+        auto it = mgr.entries.find(stream_key);
+        if (it != mgr.entries.end()) {
+          it->second.history.valid = false;
+        }
       }
       dlss5::StreamStats err_stats;
       err_stats.ok = false;
@@ -932,11 +1123,14 @@ class DLSS5Operation : public NodeOperation {
       err_stats.preset = dlss_settings.preset;
       err_stats.style = dlss_settings.style;
       err_stats.passes = dlss_settings.passes;
+      err_stats.stream_id = stream_id;
+      err_stats.active_streams = active_streams;
       err_stats.has_depth = (depth_ptr != nullptr);
-      err_stats.has_motion = (motion_ptr != nullptr);
+      err_stats.has_motion = (effective_motion_ptr != nullptr);
+      err_stats.motion_zeroed_by_mblur = motion_zeroed_by_mblur;
       err_stats.gpu_compositor = use_gpu;
       err_stats.error = dlss_res.error;
-      dlss5::record_stats(stream, err_stats);
+      dlss5::record_stats(hud_slot, err_stats);
 
       this->add_warning(nodes::NodeWarningType::Error, dlss_res.error);
       output_image.share_data(input_image);
@@ -944,17 +1138,20 @@ class DLSS5Operation : public NodeOperation {
     }
 
     {
-      HistoryTracker &tracker = history_tracker();
-      std::lock_guard<std::mutex> lock(tracker.mutex);
-      StreamHistory &h = tracker.streams[stream];
-      h.valid = true;
-      h.frame = frame;
-      h.width = size.x;
-      h.height = size.y;
-      h.preset = dlss_settings.preset;
-      h.style = dlss_settings.style;
-      h.mean_luma = mean_luma;
-      h.dll_path = dll_path_str;
+      StreamManager &mgr = stream_manager();
+      std::lock_guard<std::mutex> lock(mgr.mutex);
+      auto it = mgr.entries.find(stream_key);
+      if (it != mgr.entries.end()) {
+        StreamHistory &h = it->second.history;
+        h.valid = true;
+        h.frame = frame;
+        h.width = size.x;
+        h.height = size.y;
+        h.preset = dlss_settings.preset;
+        h.style = dlss_settings.style;
+        h.mean_luma = mean_luma;
+        h.dll_path = dll_path_str;
+      }
     }
 
     /* Map DLSS 5 output back to scene-linear space across L1/L2-resident scanline strips,
@@ -985,23 +1182,31 @@ class DLSS5Operation : public NodeOperation {
       dst_f32 = static_cast<float *>(output_image.cpu_data_for_write().data());
     }
 
-    auto finalize_pixel = [&](const float3 &orig,
+    auto finalize_pixel = [&](const float3 &orig_in,
                               const float orig_a,
                               float3 dlss_rgb,
                               const float m,
                               float *dst_px) {
+      const float3 orig(
+          sanitize_finite(orig_in.x), sanitize_finite(orig_in.y), sanitize_finite(orig_in.z));
+      dlss_rgb.x = sanitize_finite_nonneg(dlss_rgb.x);
+      dlss_rgb.y = sanitize_finite_nonneg(dlss_rgb.y);
+      dlss_rgb.z = sanitize_finite_nonneg(dlss_rgb.z);
+
       if (color_strength < 0.9999f) {
         const float orig_arr[3] = {orig.x, orig.y, orig.z};
         const float dlss_arr[3] = {dlss_rgb.x, dlss_rgb.y, dlss_rgb.z};
         const float l_orig = IMB_colormanagement_get_luminance(orig_arr);
         const float l_new = IMB_colormanagement_get_luminance(dlss_arr);
         float3 luma_only;
-        if (l_orig > 1e-4f) {
-          const float ratio = std::min(l_new / l_orig, 4.0f);
+        if (std::isfinite(l_orig) && l_orig > 1e-4f) {
+          const float ratio = std::clamp(l_new / l_orig, 0.0f, 4.0f);
           luma_only = orig * ratio;
         }
         else {
-          const float dl = std::max(l_new - l_orig, 0.0f);
+          const float dl = std::isfinite(l_new) ?
+                               std::max(l_new - std::max(l_orig, 0.0f), 0.0f) :
+                               0.0f;
           luma_only = orig + float3(dl);
         }
         dlss_rgb = math::interpolate(luma_only, dlss_rgb, color_strength);
@@ -1012,17 +1217,18 @@ class DLSS5Operation : public NodeOperation {
         const float cur_arr[3] = {dlss_rgb.x, dlss_rgb.y, dlss_rgb.z};
         const float l_orig = IMB_colormanagement_get_luminance(orig_arr);
         const float l_cur = IMB_colormanagement_get_luminance(cur_arr);
-        const float max_l = std::max(l_orig, 0.01f) * max_brighten_ratio;
-        if (l_cur > max_l && l_cur > 1e-6f) {
+        const float max_l = std::max(std::isfinite(l_orig) ? l_orig : 0.0f, 0.01f) *
+                            max_brighten_ratio;
+        if (std::isfinite(l_cur) && l_cur > max_l && l_cur > 1e-6f) {
           dlss_rgb *= (max_l / l_cur);
         }
       }
 
       const float3 final_rgb = (m < 0.9999f) ? math::interpolate(orig, dlss_rgb, m) : dlss_rgb;
-      dst_px[0] = final_rgb.x;
-      dst_px[1] = final_rgb.y;
-      dst_px[2] = final_rgb.z;
-      dst_px[3] = orig_a;
+      dst_px[0] = sanitize_finite_nonneg(final_rgb.x);
+      dst_px[1] = sanitize_finite_nonneg(final_rgb.y);
+      dst_px[2] = sanitize_finite_nonneg(final_rgb.z);
+      dst_px[3] = sanitize_alpha(orig_a);
     };
 
     threading::parallel_for(IndexRange(size.y), strip_grain, [&](const IndexRange y_range) {
@@ -1078,18 +1284,20 @@ class DLSS5Operation : public NodeOperation {
         for (int x = 0; x < w; ++x) {
           const size_t px4 = static_cast<size_t>(x) * 4;
           const float *op = lin_row + px4;
-          const float m = has_mask_image ? std::clamp(mask_row[x], 0.0f, 1.0f) : scalar_mask;
+          const float m = has_mask_image ? sanitize_mask(mask_row[x]) : scalar_mask;
           if (m <= 0.0f) {
-            out_row[px4 + 0] = op[0];
-            out_row[px4 + 1] = op[1];
-            out_row[px4 + 2] = op[2];
-            out_row[px4 + 3] = op[3];
+            out_row[px4 + 0] = sanitize_finite(op[0]);
+            out_row[px4 + 1] = sanitize_finite(op[1]);
+            out_row[px4 + 2] = sanitize_finite(op[2]);
+            out_row[px4 + 3] = sanitize_alpha(op[3]);
             continue;
           }
 
           const uint8_t *po = u8_out + px4;
           const uint8_t *pi = u8_in + px4;
-          if (preserve_hdr && po[0] == pi[0] && po[1] == pi[1] && po[2] == pi[2]) {
+          const bool orig_finite = std::isfinite(op[0]) && std::isfinite(op[1]) &&
+                                   std::isfinite(op[2]);
+          if (preserve_hdr && orig_finite && po[0] == pi[0] && po[1] == pi[1] && po[2] == pi[2]) {
             const float3 orig(op[0], op[1], op[2]);
             const float3 dlss_rgb(
                 std::max(orig.x, 0.0f), std::max(orig.y, 0.0f), std::max(orig.z, 0.0f));
@@ -1125,19 +1333,35 @@ class DLSS5Operation : public NodeOperation {
             const size_t px4 = static_cast<size_t>(x) * 4;
             const size_t k4 = static_cast<size_t>(k) * 4;
             const float *op = lin_row + px4;
-            const float3 orig(op[0], op[1], op[2]);
-            const float m = has_mask_image ? std::clamp(mask_row[x], 0.0f, 1.0f) : scalar_mask;
+            const float m = has_mask_image ? sanitize_mask(mask_row[x]) : scalar_mask;
+
+            const float inv_out_r = sanitize_finite_nonneg(row_inv_out[k4 + 0]);
+            const float inv_out_g = sanitize_finite_nonneg(row_inv_out[k4 + 1]);
+            const float inv_out_b = sanitize_finite_nonneg(row_inv_out[k4 + 2]);
+
+            const float3 orig(std::isfinite(op[0]) ? op[0] : inv_out_r,
+                              std::isfinite(op[1]) ? op[1] : inv_out_g,
+                              std::isfinite(op[2]) ? op[2] : inv_out_b);
 
             float3 dlss_rgb;
             if (preserve_hdr) {
-              dlss_rgb.x = std::max(orig.x + (row_inv_out[k4 + 0] - row_inv_in[k4 + 0]), 0.0f);
-              dlss_rgb.y = std::max(orig.y + (row_inv_out[k4 + 1] - row_inv_in[k4 + 1]), 0.0f);
-              dlss_rgb.z = std::max(orig.z + (row_inv_out[k4 + 2] - row_inv_in[k4 + 2]), 0.0f);
+              const float inv_in_r = sanitize_finite_nonneg(row_inv_in[k4 + 0]);
+              const float inv_in_g = sanitize_finite_nonneg(row_inv_in[k4 + 1]);
+              const float inv_in_b = sanitize_finite_nonneg(row_inv_in[k4 + 2]);
+              dlss_rgb.x = std::isfinite(op[0]) ?
+                               sanitize_finite_nonneg(op[0] + (inv_out_r - inv_in_r)) :
+                               inv_out_r;
+              dlss_rgb.y = std::isfinite(op[1]) ?
+                               sanitize_finite_nonneg(op[1] + (inv_out_g - inv_in_g)) :
+                               inv_out_g;
+              dlss_rgb.z = std::isfinite(op[2]) ?
+                               sanitize_finite_nonneg(op[2] + (inv_out_b - inv_in_b)) :
+                               inv_out_b;
             }
             else {
-              dlss_rgb.x = std::max(row_inv_out[k4 + 0], 0.0f);
-              dlss_rgb.y = std::max(row_inv_out[k4 + 1], 0.0f);
-              dlss_rgb.z = std::max(row_inv_out[k4 + 2], 0.0f);
+              dlss_rgb.x = inv_out_r;
+              dlss_rgb.y = inv_out_g;
+              dlss_rgb.z = inv_out_b;
             }
 
             finalize_pixel(orig, op[3], dlss_rgb, m, out_row + px4);
@@ -1179,23 +1403,30 @@ class DLSS5Operation : public NodeOperation {
     ok_stats.preset = dlss_settings.preset;
     ok_stats.style = dlss_settings.style;
     ok_stats.passes = dlss_settings.passes;
+    ok_stats.stream_id = stream_id;
+    ok_stats.active_streams = active_streams;
     ok_stats.has_depth = (depth_ptr != nullptr);
-    ok_stats.has_motion = (motion_ptr != nullptr);
+    ok_stats.has_motion = (effective_motion_ptr != nullptr);
+    ok_stats.motion_zeroed_by_mblur = motion_zeroed_by_mblur;
     ok_stats.gpu_compositor = use_gpu;
     ok_stats.prep_ms = ms_between(t_start, t_prep_done);
     ok_stats.dlss_ms = ms_between(t_prep_done, t_dlss_done);
     ok_stats.post_ms = ms_between(t_dlss_done, t_end);
     ok_stats.total_ms = ms_between(t_start, t_end);
     ok_stats.adapter_name = dlss_res.adapter_name;
-    dlss5::record_stats(stream, ok_stats);
+    dlss5::record_stats(hud_slot, ok_stats);
 
     if (profile_logging_enabled()) {
       std::printf(
-          "[DLSS5] stream=%d %dx%d gpu=%d prep=%.2f dlss=%.2f out=%.2f total=%.2f ms\n",
-          stream,
+          "[DLSS5] stream=%d (active=%d, vp=%d) %dx%d gpu=%d reset=%d mblur_zero=%d prep=%.2f dlss=%.2f out=%.2f total=%.2f ms\n",
+          stream_id,
+          active_streams,
+          is_viewport ? 1 : 0,
           size.x,
           size.y,
           use_gpu ? 1 : 0,
+          eval_reset ? 1 : 0,
+          motion_zeroed_by_mblur ? 1 : 0,
           ok_stats.prep_ms,
           ok_stats.dlss_ms,
           ok_stats.post_ms,

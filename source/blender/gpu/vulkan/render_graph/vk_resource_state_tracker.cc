@@ -80,13 +80,18 @@ ResourceHandle VKResourceStateTracker::add_aliased_image(VkImage vk_image,
                                                          VmaAllocation allocation,
                                                          const char *name)
 {
-  return add_image(vk_image,
-                   use_subresource_tracking,
-                   {VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                    VK_IMAGE_LAYOUT_UNDEFINED},
-                   allocation,
-                   name);
+  const ResourceHandle handle = add_image(vk_image,
+                                          use_subresource_tracking,
+                                          {VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                                           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                           VK_IMAGE_LAYOUT_UNDEFINED},
+                                          allocation,
+                                          name);
+  /* Aliased pool images share backing memory with prior commands in the same render graph, so
+   * initial transfers targeting them must never be hoisted ahead of prior aliases' barriers. */
+  std::scoped_lock lock(mutex);
+  resources_[handle].stamp = 1;
+  return handle;
 }
 
 ResourceHandle VKResourceStateTracker::add_swapchain_image(VkImage vk_image, const char *name)

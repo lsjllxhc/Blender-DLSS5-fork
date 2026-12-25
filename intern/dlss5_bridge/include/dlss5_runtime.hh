@@ -39,8 +39,11 @@ struct StreamStats {
   int32_t preset = 0;
   int32_t style = 1;
   int32_t passes = 1;
+  int32_t stream_id = 0;
+  int32_t active_streams = 1;
   bool has_depth = false;
   bool has_motion = false;
+  bool motion_zeroed_by_mblur = false;
   bool gpu_compositor = false;
   double prep_ms = 0.0;
   double dlss_ms = 0.0;
