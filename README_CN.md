@@ -14,6 +14,8 @@
   本仓库与构建产物**不包含** `nvngx_dlssnr.dll`。节点自身界面保持纯净无路径框；在 **`编辑 → 偏好设置 → 系统 → NVIDIA DLSS 5`**（或 `文件路径 → 渲染`）中选择一次 `nvngx_dlssnr.dll` 即可跨会话、跨工程自动持久记忆。未指定或找不到 DLL 时，节点与视图右下角叠层均会明确提示 **`无 DLSS`**。
 - **运行时模型热切换（NGX Feature 实时重建）**
   在同分辨率下切换 `Preset`（如 `Original (Honest Tench)` 与 `Optimized (FP8)`）或 `Style`（`Standard` / `Natural` / `Cinematic`）时，桥接层会自动同步 GPU 并释放重建 NGX Feature，立即生效无需重启。
+- **Vulkan 多读者 Compute SSBO 内存屏障修复（根治 RTX 50 系 Blackwell 偶发黑皮/熄灯坏帧，`v5.3.1-r6`）**
+  修复上游 Blender 5.3.1 Vulkan `VKCommandBuilder` 在同一命令缓冲区内对同一 Compute 写入的 SSBO 仅向首个读者插入 `SHADER_WRITE → SHADER_READ` 屏障、后续 Compute 读者跳过屏障的隐患（典型链路：EEVEE 灯光剔除 `Select → Sort → Zbin → Tiles` 与虚拟阴影贴图 VSM）。彻底根治 NVIDIA RTX 50 系（Blackwell）在长动画 EEVEE 正式渲染中偶发整屏局部光失效、角色皮肤与光照材质突现纯黑/半灰帧的问题，且完全不触及图形绘制 Pass、零性能回退。
 - **逐节点独立 DLSS 5 Stream 流隔离与显存自动回收（`v5.3.1-r5`）**
   每个 DLSS 5 节点实例（同合成树多节点并发/串联、同一节点组多次实例化、多场景、立体多视图以及视口/正式渲染）均按 `(视口/渲染, Scene UID, 节点 ID, ComputeContextHash, 多视图名)` 分配独立 `stream_id`、D3D12 缓冲、NGX Feature 句柄（`{stream, pass}`）与时域历史状态，彻底杜绝多开串画面与每帧 Feature 重建震荡；已关闭场景的流显存自动回收，并带 LRU 上限保护（渲染流 16 / 视口流 8）及正式渲染期间的视口自动避让。
 - **FP32/FP16 全路径 `NaN`/`Inf` 防穿透与运动模糊空矢量告警（`v5.3.1-r5`）**
@@ -73,8 +75,8 @@
   - `include/dlss5_runtime.hh` & `intern/dlss5_runtime.cc`：静态库 `bf_intern_dlss5_runtime`，负责线程安全动态加载桥接 DLL、规范化并持久化保存用户 `nvngx_dlssnr.dll` 路径，以及无锁争用的实时性能统计快照（含活跃流数量与运动模糊空矢量状态）。
 - [`source/blender/nodes/composite/nodes/node_composite_dlss5.cc`](source/blender/nodes/composite/nodes/node_composite_dlss5.cc)
   原生 `CompositorNodeDLSS5` 节点声明、逐节点独立 `StreamManager`（按视口/渲染、Scene UID、节点 ID、`ComputeContextHash` 与视图名隔离，含关闭场景自动清理与 LRU 显存回收）、零开销 `Motion Blur` 空矢量检测、FP32/FP16 全路径 `NaN`/`Inf` 防穿透净化、正式渲染期间视口流自动避让、多线程条带化 OCIO 线性/显示空间往返转换、按类持久化缓冲池复用、原生 FP16/FP32 GPU 纹理直读直写、深度/运动矢量融合转换及 HDR 高光/色度保护。
-- [`source/blender/gpu/vulkan/render_graph/vk_resource_state_tracker.cc`](source/blender/gpu/vulkan/render_graph/vk_resource_state_tracker.cc)
-  在 `add_aliased_image` 中将别名贴图初始 `stamp` 设为 `1`，防止 `VKScheduler` 将初始传输前移越过前一个别名资源的同步屏障。
+- [`source/blender/gpu/vulkan/render_graph/vk_command_builder.cc`](source/blender/gpu/vulkan/render_graph/vk_command_builder.cc) & [`vk_resource_state_tracker.cc`](source/blender/gpu/vulkan/render_graph/vk_resource_state_tracker.cc)
+  在 Vulkan RenderGraph 屏障提取周期内追踪本图被 Compute Shader 写入的 SSBO，确保后续 Compute 读者不再省略 `COMPUTE / SHADER_WRITE → COMPUTE / SHADER_READ` 屏障（根治 RTX 50 系 Blackwell 下 EEVEE `tile_main` 读到旧 `visible_count == 0` 导致局部光全灭黑皮的问题）；并在 `add_aliased_image` 中将别名贴图初始 `stamp` 设为 `1`，防止 `VKScheduler` 将初始传输前移越过前一个别名资源的同步屏障。
 - **DNA / RNA / 偏好设置 / 菜单与视图叠层（Overlay HUD）**
   - [`source/blender/blenkernel/BKE_node_legacy_types.hh`](source/blender/blenkernel/BKE_node_legacy_types.hh)、[`source/blender/makesdna/DNA_node_types.h`](source/blender/makesdna/DNA_node_types.h)、[`source/blender/makesrna/intern/rna_nodetree.cc`](source/blender/makesrna/intern/rna_nodetree.cc)、[`source/blender/makesrna/intern/rna_userdef.cc`](source/blender/makesrna/intern/rna_userdef.cc)
   - [`source/blender/makesdna/DNA_view3d_types.h`](source/blender/makesdna/DNA_view3d_types.h)、[`source/blender/makesdna/DNA_space_enums.h`](source/blender/makesdna/DNA_space_enums.h)、[`source/blender/makesrna/intern/rna_space.cc`](source/blender/makesrna/intern/rna_space.cc)

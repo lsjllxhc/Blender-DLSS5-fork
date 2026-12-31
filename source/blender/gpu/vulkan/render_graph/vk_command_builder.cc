@@ -8,6 +8,7 @@
 
 #include "vk_command_builder.hh"
 #include "BLI_index_range.hh"
+#include "BLI_set.hh"
 #include "vk_backend.hh"
 #include "vk_render_graph.hh"
 #include "vk_to_string.hh"
@@ -15,6 +16,14 @@
 #include <sstream>
 
 namespace blender::gpu::render_graph {
+
+/* Track buffers written by a compute shader earlier in the current render graph submission.
+ * Workaround for NVIDIA Vulkan (Blackwell / RTX 50-series) compute-to-compute visibility issue:
+ * when multiple compute dispatches in the same command buffer read an SSBO modified by an earlier
+ * compute dispatch (e.g., EEVEE light culling Select -> Sort -> Zbin -> Tiles), eliding the
+ * SHADER_WRITE -> SHADER_READ barrier on subsequent compute readers can let later dispatches
+ * observe stale pre-atomic values (visible_count == 0 -> all light tiles culled to 0). */
+static thread_local Set<ResourceHandle> g_compute_written_buffers;
 
 static VkImageLayout to_default_image_layout(VkImageAspectFlags aspect, bool use_local_read)
 {
@@ -81,6 +90,7 @@ void VKCommandBuilder::groups_extract_barriers(VKRenderGraph &render_graph,
   barrier_list_.clear();
   vk_buffer_memory_barriers_.clear();
   vk_image_memory_barriers_.clear();
+  g_compute_written_buffers.clear();
 
   ImageTracker image_tracker(*this);
 
@@ -375,6 +385,7 @@ void VKCommandBuilder::groups_extract_barriers(VKRenderGraph &render_graph,
 
   BLI_assert(group_pre_barriers_.size() == group_nodes_.size());
   BLI_assert(group_post_barriers_.size() == group_nodes_.size());
+  g_compute_written_buffers.clear();
 }
 
 void VKCommandBuilder::groups_build_commands(VKRenderGraph &render_graph,
@@ -655,7 +666,11 @@ void VKCommandBuilder::add_buffer_read_barriers(VKRenderGraph &render_graph,
         versioned_resource.handle);
     VKResourceBarrierState &resource_state = resource.barrier_state;
     const bool is_first_read = resource_state.is_new_stamp();
-    if (!is_first_read &&
+    const bool need_compute_read_barrier =
+        !is_first_read && (node_stages == VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) &&
+        ((link.vk_access_flags & VK_ACCESS_SHADER_READ_BIT) != 0) &&
+        g_compute_written_buffers.contains(versioned_resource.handle);
+    if (!is_first_read && !need_compute_read_barrier &&
         (resource_state.vk_access & link.vk_access_flags) == link.vk_access_flags &&
         (resource_state.vk_pipeline_stages & node_stages) == node_stages)
     {
@@ -663,9 +678,13 @@ void VKCommandBuilder::add_buffer_read_barriers(VKRenderGraph &render_graph,
       continue;
     }
 
-    const VkAccessFlags wait_access = resource_state.vk_access;
+    const VkAccessFlags wait_access = need_compute_read_barrier ? VK_ACCESS_SHADER_WRITE_BIT :
+                                                                  resource_state.vk_access;
 
-    r_barrier.src_stage_mask |= resource_state.vk_pipeline_stages;
+    r_barrier.src_stage_mask |= need_compute_read_barrier ?
+                                    (resource_state.vk_pipeline_stages |
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) :
+                                    resource_state.vk_pipeline_stages;
     r_barrier.dst_stage_mask |= node_stages;
 
     if (is_first_read) {
@@ -703,6 +722,15 @@ void VKCommandBuilder::add_buffer_write_barriers(VKRenderGraph &render_graph,
 
     resource_state.vk_access = link.vk_access_flags;
     resource_state.vk_pipeline_stages = node_stages;
+
+    if ((node_stages & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT) != 0 &&
+        (link.vk_access_flags & VK_ACCESS_SHADER_WRITE_BIT) != 0)
+    {
+      g_compute_written_buffers.add(versioned_resource.handle);
+    }
+    else {
+      g_compute_written_buffers.remove(versioned_resource.handle);
+    }
 
     if (wait_access != VK_ACCESS_NONE) {
       add_buffer_barrier(resource.buffer.vk_buffer, r_barrier, wait_access, link.vk_access_flags);
